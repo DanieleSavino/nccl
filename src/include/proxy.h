@@ -101,6 +101,15 @@ struct ncclProxyOp {
   int nChannels;
   int nPeers;
 
+  size_t bineCount;
+  size_t bineChannelOffset;
+  size_t bineChannelCount;
+  size_t bineChunkCount;
+  size_t bineSlotElems;
+  int bineNChannels;   // channelHi - channelLo + 1
+  int bineChanIdx;     // channelId - channelLo
+  int bineEltSize;     // ncclTypeSize(datatype)
+
   // Profiler plugin
   union {
     struct ncclTaskColl* coll;

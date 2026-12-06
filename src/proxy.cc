@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "bine.h"
+#include "bine_ag.h"
 #include "collectives.h"
 #include "comm.h"
 #include "include/bine_helper.h"
@@ -858,9 +859,265 @@ static ncclResult_t SaveProxyBineArTree(struct ncclComm* comm, struct ncclChanne
   return ncclSuccess;
 }
 
+struct BineHostPart {
+  ssize_t count, channelCount, chunkCount;
+  int ownLo, ownHi;
+  bool idle;
+};
+
+static BineHostPart bineHostPartition(const struct ncclProxyOp* op, int nRanks, bool allowPos) {
+  BineHostPart P;
+  P.count = op->bineCount;
+  P.channelCount = op->bineChannelCount;
+  P.chunkCount = op->bineChunkCount;
+  P.idle = (P.channelCount == 0) || (P.count == 0);
+  BineOwn o = bineOwnRange((size_t)P.count, (size_t)op->bineEltSize, op->bineNChannels,
+                           op->bineChanIdx, nRanks, allowPos);
+  P.ownLo = o.lo; P.ownHi = o.hi;
+  if (o.pos) {
+    P.channelCount = P.count;
+    P.idle = (o.lo >= o.hi) || (P.count == 0);
+  }
+  return P;
+}
+
+static inline ssize_t bineCeil(ssize_t a, ssize_t b) { return (a + b - 1) / b; }
+
+// Mirrors bineForRange: number of fn() calls.
+static int bineXfersRange(int lo, int hi, const BineHostPart& P) {
+  if (hi <= lo) return 0;
+  if (P.channelCount == P.count)
+    return (int)bineCeil((ssize_t)(hi - lo) * P.count, P.chunkCount);
+  return (int)(bineCeil(P.channelCount, P.chunkCount) * (hi - lo));
+}
+
+// Mirrors bineForMapped (always chunk-outer, block-inner).
+static int bineXfersMapped(int lo, int hi, const BineHostPart& P) {
+  if (hi <= lo) return 0;
+  return (int)(bineCeil(P.channelCount, P.chunkCount) * (hi - lo));
+}
+
+// Mirrors bineForCircRange.
+static int bineXfersCirc(int start, int span, int nRanks, const BineHostPart& P) {
+  const int end = start + span;
+  int n = bineXfersRange(std::max(start, P.ownLo), std::min(std::min(end, nRanks), P.ownHi), P);
+  if (end > nRanks) n += bineXfersRange(P.ownLo, std::min(end - nRanks, P.ownHi), P);
+  return n;
+}
+
+static ncclResult_t bineReg(struct ncclComm* comm, struct ncclChannel* channel,
+                            struct ncclProxyOp* op, bool* justInquire,
+                            int peer, bool isRecv, int nXfers, int chunkSteps) {
+  if (nXfers <= 0) return ncclSuccess;
+  op->nsteps = nXfers * chunkSteps;
+  return SaveProxy(comm, channel, isRecv ? proxyRecv : proxySend, peer, op, 0, justInquire);
+}
+
+// Non-PAT butterfly AllGather: SEND / PERMUTATION / DOUBLE_SEND / BLOCK_BY_BLOCK.
+// One proxy step per kernel transfer (n <= chunkCount). Registration order per
+// connection must equal kernel order.
+static ncclResult_t SaveProxyBineAgButterfly(struct ncclComm* comm, struct ncclChannel* channel,
+                                             struct ncclProxyOp* op, bool* justInquire,
+                                             int chunkSteps) {
+  const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
+  const int steps = channel->bine.nDoublingSteps;
+  const int nRanks = comm->nRanks;
+  const int rank = comm->rank;
+
+  const bool allowPos = (buffMan != PERMUTATION);      // must match binePartition calls
+  const BineHostPart P = bineHostPartition(op, nRanks, allowPos);
+  if (P.idle) return ncclSuccess;                      // kernel returns early too
+
+  auto owns = [&](int pos) { return pos >= P.ownLo && pos < P.ownHi; };
+  const int xfersPerBlock = (int)bineCeil(P.channelCount, P.chunkCount);
+
+  if (buffMan == DOUBLE_SEND) {
+    if (channel->dhlvBinePartner == nullptr) {
+      WARN("BINE DOUBLE_SEND: dhlv partner table missing");
+      return ncclInternalError;
+    }
+    const int p = nRanks;
+    int a = rank;
+    for (int s = steps - 1; s >= 0; --s) {
+      const int g = steps - 1 - s;
+      const int span = 1 << g;
+      const bool sendBottom = ((rank & 1) == (g & 1));
+      const int sendStart = a;
+      const int recvStart = sendBottom ? (a - span + p) % p : (a + span) % p;
+      if (sendBottom) a = recvStart;                   // update even if inactive (kernel does)
+
+      const int partner = channel->dhlvBinePartner[rank * steps + s];
+      if (partner < 0 || partner == rank) continue;
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,
+                        bineXfersCirc(recvStart, span, p, P), chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false,
+                        bineXfersCirc(sendStart, span, p, P), chunkSteps));
+    }
+    return ncclSuccess;
+  }
+
+  // SEND / PERMUTATION / BLOCK_BY_BLOCK share the position-space butterfly.
+  if (channel->bineIndex == nullptr || channel->binePartner == nullptr) {
+    WARN("BINE index/partner tables are missing for AG butterfly");
+    return ncclInternalError;
+  }
+  const int myIdx = bineSendIndex(channel->bineIndex, rank, steps);
+
+  // SEND pre-step: block `rank` -> position `rank` on redistTo.
+  if (buffMan == SEND) {
+    if (channel->bineOrder == nullptr) {
+      WARN("BINE order table missing for SEND");
+      return ncclInternalError;
+    }
+    const int redistTo = bineSendOrder(channel->bineOrder, rank, steps);
+    const int redistFrom = myIdx;
+    if (redistTo != rank) {
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, redistFrom, true,
+                        owns(myIdx) ? xfersPerBlock : 0, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, redistTo, false,
+                        owns(rank) ? xfersPerBlock : 0, chunkSteps));
+    }
+  }
+
+  for (int s = 0; s < steps; ++s) {
+    const int partner = bineSendPartner(channel->binePartner, rank, s, steps);
+    if (partner < 0) continue;
+    const int span = 1 << s;
+    const int base = (myIdx >> (s + 1)) << (s + 1);
+    const bool keepLower = ((myIdx >> s) & 1) == 0;
+    const int sendBeg = keepLower ? base : base + span;
+    const int recvBeg = keepLower ? base + span : base;
+    const int sLo = std::max(sendBeg, P.ownLo), sHi = std::min(sendBeg + span, P.ownHi);
+    const int rLo = std::max(recvBeg, P.ownLo), rHi = std::min(recvBeg + span, P.ownHi);
+
+    int nS, nR;
+    if (buffMan == BLOCK_BY_BLOCK) { nS = bineXfersMapped(sLo, sHi, P); nR = bineXfersMapped(rLo, rHi, P); }
+    else                           { nS = bineXfersRange(sLo, sHi, P);  nR = bineXfersRange(rLo, rHi, P); }
+
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,  nR, chunkSteps));
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false, nS, chunkSteps));
+  }
+  // PERMUTATION's final in-place permutation is local: no proxy ops.
+  return ncclSuccess;
+}
+
+// Non-PAT butterfly ReduceScatter: SEND / PERMUTATION / DOUBLE_SEND / BLOCK_BY_BLOCK.
+// Mirrors the kernels op by op; registration order per connection == kernel order.
+static ncclResult_t SaveProxyBineRsButterfly(struct ncclComm* comm, struct ncclChannel* channel,
+                                             struct ncclProxyOp* op, bool* justInquire,
+                                             int chunkSteps) {
+  const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
+  const int steps = channel->bine.nDoublingSteps;
+  const int nRanks = comm->nRanks;
+  const int rank = comm->rank;
+
+  const bool allowPos = (buffMan != PERMUTATION);      // must match binePartition calls
+  const BineHostPart P = bineHostPartition(op, nRanks, allowPos);
+  if (P.idle) return ncclSuccess;                      // kernel returns early too
+
+  auto owns = [&](int pos) { return pos >= P.ownLo && pos < P.ownHi; };
+  const int xfersPerBlock = (int)bineCeil(P.channelCount, P.chunkCount);
+
+  // ---------------- DOUBLE_SEND ----------------
+  if (buffMan == DOUBLE_SEND) {
+    if (channel->dhlvBinePartner == nullptr) {
+      WARN("BINE DOUBLE_SEND RS: dhlv partner table missing");
+      return ncclInternalError;
+    }
+    const int p = nRanks;
+    int M_down_even = 0, M_up_even = 0;
+    for (int g = 0; g < steps; ++g) {
+      if (g % 2 == 0) M_down_even += (1 << g);
+      else            M_up_even += (1 << g);
+    }
+    int a = (rank % 2 == 0) ? (rank - M_down_even) % p : (rank - M_up_even) % p;
+    if (a < 0) a += p;
+
+    for (int s = 0; s < steps; ++s) {
+      const int partner = channel->dhlvBinePartner[rank * steps + s];
+      const int g = steps - 1 - s;
+      const int span = 1 << g;
+      const bool sendBottom = ((rank % 2) == (g % 2));
+      const int sendStart = (a + (sendBottom ? 0 : span)) % p;
+      const int recvStart = (a + (sendBottom ? span : 0)) % p;
+      a = recvStart;                                   // updated even if idle (kernel does)
+      if (partner < 0) continue;
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,
+                        bineXfersCirc(recvStart, span, p, P), chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false,
+                        bineXfersCirc(sendStart, span, p, P), chunkSteps));
+    }
+    return ncclSuccess;
+  }
+
+  if (channel->bineIndex == nullptr || channel->bineOrder == nullptr ||
+      channel->binePartner == nullptr) {
+    WARN("BINE index/order/partner tables are missing for RS butterfly");
+    return ncclInternalError;
+  }
+  const int myIdx = bineSendIndex(channel->bineIndex, rank, steps);
+
+  // ---------------- BLOCK_BY_BLOCK ----------------
+  if (buffMan == BLOCK_BY_BLOCK) {
+    int low = 0, high = nRanks;
+    for (int step = 0; step < steps; ++step) {
+      const int mid = (low + high) >> 1;
+      const bool keepLower = (myIdx < mid);
+      const int span = keepLower ? (high - mid) : (mid - low);
+      const int partner = channel->binePartner[rank * steps + step];   // kernel indexes directly
+      if (partner >= 0) {
+        const int recvBegin = keepLower ? low : mid;
+        const int sendBegin = keepLower ? mid : low;
+        const int sLo = std::max(sendBegin, P.ownLo), sHi = std::min(sendBegin + span, P.ownHi);
+        const int rLo = std::max(recvBegin, P.ownLo), rHi = std::min(recvBegin + span, P.ownHi);
+        NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,
+                          bineXfersMapped(rLo, rHi, P), chunkSteps));
+        NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false,
+                          bineXfersMapped(sLo, sHi, P), chunkSteps));
+      }
+      if (keepLower) high = mid; else low = mid;
+    }
+    return ncclSuccess;                                // final copy is local
+  }
+
+  // ---------------- SEND / PERMUTATION: halving in position space ----------------
+  for (int s = steps - 1; s >= 0; --s) {
+    const int partner = bineSendPartner(channel->binePartner, rank, s, steps);
+    if (partner < 0) continue;
+    const int span = 1 << s;
+    const int base = (myIdx >> (s + 1)) << (s + 1);
+    const bool keepLower = ((myIdx >> s) & 1) == 0;
+    const int sendBeg = keepLower ? base + span : base;
+    const int recvBeg = keepLower ? base : base + span;
+    // Permutation: kernel passes unclipped ranges, but ownLo/Hi == 0/nRanks there,
+    // so clipping is a no-op and the same formula holds.
+    const int sLo = std::max(sendBeg, P.ownLo), sHi = std::min(sendBeg + span, P.ownHi);
+    const int rLo = std::max(recvBeg, P.ownLo), rHi = std::min(recvBeg + span, P.ownHi);
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,
+                      bineXfersRange(rLo, rHi, P), chunkSteps));
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false,
+                      bineXfersRange(sLo, sHi, P), chunkSteps));
+  }
+
+  // SEND post-step: position myIdx -> its owner rank myIdx; I receive block `rank`
+  // from order[rank]. PERMUTATION's local permutation/final copy: no proxy ops.
+  if (buffMan == SEND) {
+    const int redistTo = myIdx;
+    const int redistFrom = bineSendOrder(channel->bineOrder, rank, steps);
+    if (redistTo != rank) {
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, redistFrom, true,
+                        owns(rank) ? xfersPerBlock : 0, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, redistTo, false,
+                        owns(myIdx) ? xfersPerBlock : 0, chunkSteps));
+    }
+  }
+  return ncclSuccess;
+}
+
 static ncclResult_t SaveProxyBine(struct ncclComm *comm, struct ncclChannel *channel,
                                   struct ncclProxyOp *op, bool *justInquire) {
   const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
+  const ncclBineVariant_t bineVar = channel->bine.variant;
   const int nRanks = comm->nRanks;
   if (nRanks <= 1) return ncclSuccess;
 
@@ -886,7 +1143,8 @@ static ncclResult_t SaveProxyBine(struct ncclComm *comm, struct ncclChannel *cha
   const int nLoops = (nstepsPerLoop > 0) ? std::max(1, savedNsteps / (nstepsPerLoop * chunkSteps)) : 1;
 
   // ---- Halving (tree) phase ----
-  if (hasHalving && !bineArDoubling) {
+  if (hasHalving && !bineArDoubling &&
+    !(bineVar == BUTTERFLY && op->coll == ncclFuncReduceScatter)) {
     std::vector<int> sendPeers, recvPeers;
     sendPeers.reserve(nRanks); recvPeers.reserve(nRanks);
     const bool includeBroadcastPhase = (op->coll == ncclFuncBroadcast || op->coll == ncclFuncAllReduce);
@@ -914,29 +1172,122 @@ static ncclResult_t SaveProxyBine(struct ncclComm *comm, struct ncclChannel *cha
     for (int peer : sendPeers) NCCLCHECK(SaveProxy(comm, channel, proxySend, peer, op, 0, justInquire));
   }
 
+  if(bineVar == TREE) {
+    if(op->coll == ncclFuncAllReduce) {
+      NCCLCHECK(SaveProxyBineArTree(comm, channel, op, justInquire));
+      op->nsteps = savedNsteps;
+      return ncclSuccess;
+    }
+    else if(op->coll == ncclFuncAllGather) {
+      NCCLCHECK(SaveProxyBineAgTree(comm, channel, op, justInquire, nLoops, chunkSteps));
+      op->nsteps = savedNsteps;
+      return ncclSuccess;
+    }
+    else if(op->coll == ncclFuncReduceScatter) {
+      NCCLCHECK(SaveProxyBineRsTree(comm, channel, op, justInquire, nLoops, chunkSteps));
+      op->nsteps = savedNsteps;
+      return ncclSuccess;
+    }
+  }
+
+  if (hasDoubling && bineVar == BUTTERFLY &&
+      (op->coll == ncclFuncAllGather || op->coll == ncclFuncReduceScatter)) {
+    if (op->coll == ncclFuncAllGather)
+      NCCLCHECK(SaveProxyBineAgButterfly(comm, channel, op, justInquire, chunkSteps));
+    else
+      NCCLCHECK(SaveProxyBineRsButterfly(comm, channel, op, justInquire, chunkSteps));
+    op->nsteps = savedNsteps;
+    return ncclSuccess;
+  }
+
   // ---- Doubling phase ----
   // Kernel step s -> generic step doublingSteps-1-s (bineSendPartner). Kernel step s moves 2^s blocks.
   if (hasDoubling) {
     switch (buffMan) {
-    case TREE: {
-      if(op->coll == ncclFuncAllReduce) {
-        NCCLCHECK(SaveProxyBineArTree(comm, channel, op, justInquire));
-        op->nsteps = savedNsteps;
-        return ncclSuccess;
-      }
-      else if(op->coll == ncclFuncAllGather) {
-        NCCLCHECK(SaveProxyBineAgTree(comm, channel, op, justInquire, nLoops, chunkSteps));
-        op->nsteps = savedNsteps;
-        return ncclSuccess;
-      }
-      else if(op->coll == ncclFuncReduceScatter) {
-        NCCLCHECK(SaveProxyBineRsTree(comm, channel, op, justInquire, nLoops, chunkSteps));
-        op->nsteps = savedNsteps;
-        return ncclSuccess;
-      }
+    case PERMUTATION : {
+	if(bineVar == PAT) {
+          if (channel->binePartner == nullptr || channel->bineIndex == nullptr) {
+            WARN("BINE index/partner tables are missing for PERMUTATION");
+            return ncclInternalError;
+          }
+          const int myIdx = bineSendIndex(channel->bineIndex, rank, doublingSteps);
+          BineAgGeom g;
+          g.init(doublingSteps, op->bineCount, op->bineChannelOffset, op->bineChannelCount,
+                 op->bineChunkCount, op->bineSlotElems);
+          BineAGPermutationAlgorithm algo(g, myIdx);
+  
+          int nSend[BINE_MAX_STEPS + 1] = {0}, nRecv[BINE_MAX_STEPS + 1] = {0};
+          struct ncclPatStep ps = {0};
+          do {
+            algo.getNextOp(&ps);
+            if (ps.flags & PatSkipped) continue;        // continue still evaluates ps.last
+            if (ps.recvDim >= 0 && ps.postRecv) nRecv[ps.recvDim]++;
+            if (ps.sendDim >= 0 && ps.postSend) nSend[ps.sendDim]++;
+          } while (ps.last != 2);
+  
+          // One step per dimension -> one recv and one send op per connection.
+          // The final permutation is local: no proxy ops for it.
+          for (int d = 0; d < doublingSteps; ++d) {
+            if (!nRecv[d] && !nSend[d]) continue;
+            const int partner = bineSendPartner(channel->binePartner, rank, d, doublingSteps);
+            if (partner < 0 || partner == rank) {
+              WARN("BINE PERMUTATION: invalid partner %d for dim %d", partner, d);
+              return ncclInternalError;
+            }
+            if (nRecv[d]) {
+              op->nsteps = nRecv[d];
+              NCCLCHECK(SaveProxy(comm, channel, proxyRecv, partner, op, 0, justInquire));
+            }
+            if (nSend[d]) {
+              op->nsteps = nSend[d];
+              NCCLCHECK(SaveProxy(comm, channel, proxySend, partner, op, 0, justInquire));
+            }
+          }
+          break;   // common tail restores op->nsteps = savedNsteps INFO: std PERMUTATION should go on bbb path
+	}
     }
-    case PERMUTATION :
     case BLOCK_BY_BLOCK: {
+      if (op->coll == ncclFuncAllGather && bineVar == PAT) {
+        if (channel->binePartner == nullptr || channel->bineIndex == nullptr ||
+            channel->bineOrder == nullptr) {
+          WARN("BINE index/order/partner tables are missing for BLOCK_BY_BLOCK");
+          return ncclInternalError;
+        }
+        const int myIdx = bineSendIndex(channel->bineIndex, rank, doublingSteps);
+        BineAgGeom g;
+        g.init(doublingSteps, op->bineCount, op->bineChannelOffset, op->bineChannelCount,
+               op->bineChunkCount, op->bineSlotElems);
+        BineAGBlockByBlockAlgorithm algo(g, rank, myIdx, channel->bineOrder);
+
+        int nSend[BINE_MAX_STEPS + 1] = {0}, nRecv[BINE_MAX_STEPS + 1] = {0};
+        struct ncclPatStep ps = {0};
+        do {
+          algo.getNextOp(&ps);
+          if (ps.flags & PatSkipped) continue;        // continue still evaluates ps.last
+          if (ps.recvDim >= 0 && ps.postRecv) nRecv[ps.recvDim]++;
+          if (ps.sendDim >= 0 && ps.postSend) nSend[ps.sendDim]++;
+        } while (ps.last != 2);
+
+        // One step per dimension -> one recv and one send op per connection.
+        for (int d = 0; d < doublingSteps; ++d) {
+          if (!nRecv[d] && !nSend[d]) continue;
+          const int partner = bineSendPartner(channel->binePartner, rank, d, doublingSteps);
+          if (partner < 0 || partner == rank) {
+            WARN("BINE BLOCK_BY_BLOCK: invalid partner %d for dim %d", partner, d);
+            return ncclInternalError;
+          }
+          if (nRecv[d]) {
+            op->nsteps = nRecv[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxyRecv, partner, op, 0, justInquire));
+          }
+          if (nSend[d]) {
+            op->nsteps = nSend[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxySend, partner, op, 0, justInquire));
+          }
+        }
+        break;   // common tail restores op->nsteps = savedNsteps
+      }
+
       // AG: kernel step s ascending. RS: paper step j ascending = kernel step steps-1-j, i.e. s descending.
       const bool isRS = (op->coll == ncclFuncReduceScatter);
       for (int i = 0; i < doublingSteps; ++i) {
@@ -954,6 +1305,43 @@ static ncclResult_t SaveProxyBine(struct ncclComm *comm, struct ncclChannel *cha
     case DOUBLE_SEND: {
       const bool isRS = (op->coll == ncclFuncReduceScatter);
       const bool isAG = (op->coll == ncclFuncAllGather);
+
+      if (isAG && bineVar == PAT) {
+        BineAgGeom g;
+        g.init(doublingSteps, op->bineCount, op->bineChannelOffset, op->bineChannelCount,
+               op->bineChunkCount, op->bineSlotElems);
+        BineAGDoubleSendAlgorithm algo(g, rank);
+
+        int nSend[BINE_MAX_STEPS + 1] = {0}, nRecv[BINE_MAX_STEPS + 1] = {0};
+        struct ncclPatStep ps = {0};
+        do {
+          algo.getNextOp(&ps);
+          if (ps.flags & PatSkipped) continue;        // continue still evaluates ps.last
+          if (ps.recvDim >= 0 && ps.postRecv) nRecv[ps.recvDim]++;
+          if (ps.sendDim >= 0 && ps.postSend) nSend[ps.sendDim]++;
+        } while (ps.last != 2);
+
+        // One step per dimension, so each connection sees exactly one op.
+        // Dim d is connected to dhlvBinePartner[rank*S + d] (same table the kernel uses).
+        for (int d = 0; d < doublingSteps; ++d) {
+          const int partner = channel->dhlvBinePartner[rank * doublingSteps + d];
+          if (!nRecv[d] && !nSend[d]) continue;
+          if (partner < 0 || partner == rank) {
+            WARN("BINE DOUBLE_SEND: invalid partner %d for dim %d", partner, d);
+            return ncclInternalError;
+          }
+          if (nRecv[d]) {
+            op->nsteps = nRecv[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxyRecv, partner, op, 0, justInquire));
+          }
+          if (nSend[d]) {
+            op->nsteps = nSend[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxySend, partner, op, 0, justInquire));
+          }
+        }
+        break;   // common tail restores op->nsteps = savedNsteps
+      }
+
       if (!isRS && !isAG) {
         WARN("BINE DOUBLE_SEND is only implemented for ReduceScatter/AllGather");
         return ncclInternalError;
@@ -971,6 +1359,42 @@ static ncclResult_t SaveProxyBine(struct ncclComm *comm, struct ncclChannel *cha
     }
 
     case SEND: {
+
+      if(op->coll == ncclFuncAllGather && bineVar == PAT) {
+        BineAgGeom g;
+        g.init(doublingSteps, op->bineCount, op->bineChannelOffset, op->bineChannelCount,
+              op->bineChunkCount, op->bineSlotElems);
+        const int myIdx = bineSendIndex(channel->bineIndex, rank, doublingSteps);
+        BineAgPre pre = bineAgPre(channel->binePartner, channel->bineIndex, channel->bineOrder,
+                                  rank, doublingSteps);
+        BineAGAlgorithm algo(g, rank, myIdx, pre);
+
+        int nSend[BINE_MAX_STEPS + 1] = {0}, nRecv[BINE_MAX_STEPS + 1] = {0};
+        struct ncclPatStep ps = {0};
+        do {
+          algo.getNextOp(&ps);
+          if (ps.flags & PatSkipped) continue;        // continue still evaluates ps.last
+          if (ps.recvDim >= 0 && ps.postRecv) nRecv[ps.recvDim]++;
+          if (ps.sendDim >= 0 && ps.postSend) nSend[ps.sendDim]++;
+        } while (ps.last != 2);
+
+        for (int d = 0; d <= doublingSteps; ++d) {
+          const int partner = d < doublingSteps
+              ? bineSendPartner(channel->binePartner, rank, d, doublingSteps) : -1;
+          if (nRecv[d]) {
+            op->nsteps = nRecv[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxyRecv, d < doublingSteps ? partner : pre.recvPeer,
+                                op, 0, justInquire));
+          }
+          if (nSend[d]) {
+            op->nsteps = nSend[d];
+            NCCLCHECK(SaveProxy(comm, channel, proxySend, d < doublingSteps ? partner : pre.sendPeer,
+                                op, 0, justInquire));
+          }
+        }
+        break;   // the common tail restores op->nsteps = savedNsteps
+      }
+
       if (channel->bineIndex == nullptr || channel->bineOrder == nullptr) {
         WARN("BINE index/order tables are missing for SEND");
         return ncclInternalError;
