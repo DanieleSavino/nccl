@@ -350,6 +350,14 @@ ncclResult_t buildBineTables(struct ncclComm *comm)
 
       comm->channels[c].bine.bufferManagement = bineBufMgmt;
       comm->channels[c].bine.variant = bineVariant;
+
+      // Pipelined AllReduce (NCCL_BINE_VARIANT=PAT + SEND): loop granularity. <= 0 -> default.
+      const char* str_pipeLoops = ncclGetEnv("NCCL_BINE_AR_PIPE_LOOPS_PER_STEP");
+      const char* str_pipeChunk = ncclGetEnv("NCCL_BINE_AR_PIPE_MIN_CHUNK");
+      comm->channels[c].bine.arPipeLoopsPerStep =
+          str_pipeLoops ? atoi(str_pipeLoops) : BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP;
+      comm->channels[c].bine.arPipeMinChunkBytes =
+          str_pipeChunk ? atoi(str_pipeChunk) : BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES;
     }
 
     INFO(NCCL_GRAPH,

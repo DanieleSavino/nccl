@@ -163,11 +163,14 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
     }
  
     // ---- AllReduce variants ----
+    // Must match the kernel dispatch (device/all_reduce.h) and SaveProxyBine: TREE always runs
+    // the tree, any other variant with SEND runs the butterfly (bulk or pipelined).
     // RSAG: RS halving + AG doubling over binePartner[] only (SEND buffers).
     const bool arRsagOk =
-        arEnabled && buffMan == SEND && doublingSteps > 0 && channel->binePartner != nullptr;
+        arEnabled && bineVar != TREE && buffMan == SEND && doublingSteps > 0 &&
+        channel->binePartner != nullptr;
     // TREE: pipelined reduce+bcast on one fixed-root tree per channel.
-    const bool arTreeOk = arEnabled && hasStepTables && steps <= BINE_AR_MAX_FAN;
+    const bool arTreeOk = arEnabled && bineVar == TREE && hasStepTables && steps <= BINE_AR_MAX_FAN;
     const bool agTreeOk = agEnabled && bineVar == TREE && hasStepTables &&
                            steps <= BINE_AR_MAX_FAN && (1 << steps) == nRanks;
 

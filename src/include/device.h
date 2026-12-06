@@ -207,6 +207,10 @@ struct ncclBine {
   int* order;
   ncclBineBufferManagement_t bufferManagement;
   ncclBineVariant_t variant;
+  // INFO: [HLC] Pipelined AllReduce (variant PAT + SEND, SIMPLE). Read by kernel AND proxy, so
+  // they must live here (copied to the device with the rest of the struct).
+  int arPipeLoopsPerStep;   // target loops = arPipeLoopsPerStep * nDoublingSteps
+  int arPipeMinChunkBytes;  // never split a position below this many bytes per loop
 };
 
 #define NCCL_MAX_DIRECT_ARITY 7

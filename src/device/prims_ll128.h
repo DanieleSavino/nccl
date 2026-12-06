@@ -432,4 +432,11 @@ public:
   __device__ void recvReduceCopySend(intptr_t inpIx, intptr_t outIx, int eltN, bool postOp=false) {
     return GenericOp<1, 1, Input, Output>(inpIx, outIx, eltN, postOp);
   }
+  // INFO: [HLC] Local operand from the output buffer, no preOp (see prims_simple.h).
+  __device__ void recvReduceCopyFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
+    return GenericOp<1, 0, Output, Output>(srcIx, outIx, eltN, postOp);
+  }
+  __device__ void recvReduceCopySendFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
+    return GenericOp<1, 1, Output, Output>(srcIx, outIx, eltN, postOp);
+  }
 };

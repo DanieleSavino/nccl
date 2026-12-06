@@ -172,20 +172,236 @@ __device__ __forceinline__ void runBineTree(int tid, int nthreads, ncclDevWorkCo
 }
 
 
-// AllReduce = Bine RS (halving, in position space) + Bine AG (doubling), SEND buffer management.
-// Position p lives at block slot p of the (recvbuff) vector. The RS leaves the fully reduced
-// block at slot myIdx, and the AG starts from that same slot, so no redistribution is needed.
+// ===========================================================================
+// AllReduce butterfly, SEND buffer management
+// ===========================================================================
+// AllReduce = Bine RS (halving) + Bine AG (doubling) in POSITION space. Rank r owns position
+// x = bineSendIndex(r). Kernel step s pairs r with partners[s]; A_s = [(x>>s)<<s, +2^s) is the
+// aligned run of 2^s positions that contains x:
+//   RS step s (S-1 .. 0): send A_{s+1}\A_s (partial), recv-reduce A_s.
+//   AG step s (0 .. S-1): send A_s (final),          recv A_{s+1}\A_s.
+// The RS leaves the final value of position x at x, which is where the AG starts, so SEND needs
+// no redistribution at all for AllReduce.
 //
-// Layout: like ring allreduce, each channel slice is cut into loops of nRanks blocks of chunkCount
-// elements. Block b of loop l starts at gridOffset + l*nRanks*chunkCount + b*chunkCount.
-// Tail blocks can be short or empty, but both sides derive the same size from the block index,
-// and empty blocks still run a primitive call so the proxy slot count matches.
+// Ring-like details:
+//  * No seeding copy: the first RS step reads sendbuff (Input) and writes recvbuff (Output),
+//    later steps keep partial results in recvbuff. Only Input-sourced ops apply RedOp's preOp,
+//    and the *FromOutput ops never do, so PreMulSum (ncclAvg) scales each contribution once.
+//  * RS step 0 and AG step 0 have the same partner and are fused, like the ring's
+//    recvReduceCopySend: send partial(x^1), recvReduceCopySend(x) (final value stored AND
+//    forwarded in one pass, the only place postOp is applied), recv final(x^1).
+//
+// Data layout: BineArGeom (bine_helper.h). The send range on one end is the recv range on the
+// other, so both ends always issue the same number of ops, in the same order. The proxy mirrors
+// the counts in SaveProxyBineArButterfly.
 
+// Work-wide barrier over the threads running this work. Barrier 1 is never used by Primitives
+// (they use 15-group / 14-group), and unlike __syncthreads it does not assume nthreads==blockDim.
+__device__ __forceinline__ void bineArWorkBarrier(int nthreads) {
+  if (nthreads == WARP_SIZE) __syncwarp();
+  else barrier_sync(1, nthreads);
+}
+
+template <typename T>
+__device__ __forceinline__ void bineArLocalCopy(int tid, int nthreads, ncclDevWorkColl* work,
+                                                ssize_t gridOffset, ssize_t channelCount) {
+  const T* in = (const T*)work->sendbuff;
+  T* out = (T*)work->recvbuff;
+  if (in != out)
+    for (ssize_t e = tid; e < channelCount; e += nthreads)
+      out[gridOffset + e] = in[gridOffset + e];
+}
+
+// Half the threads send, half receive, each with its own Primitives (same layout as the newer
+// AG/RS kernels). Bine never registers user buffers (register/coll_reg.cc), so Direct would be
+// a no-op; it is also unsafe for the RS (a direct write would overwrite the partner's partial).
+template <typename T, typename RedOp, typename Proto, typename SendFn, typename RecvFn>
+__device__ __forceinline__ void bineArSplit(int tid, int nthreads, ncclDevWorkColl* work,
+                                            int peer, SendFn sendFn, RecvFn recvFn) {
+  const int nSend = (nthreads / 2 / WARP_SIZE) * WARP_SIZE;
+  int peers[1] = {peer};
+  if (tid < nSend) {
+    Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0> prims(
+        tid, nSend, nullptr, peers, work->sendbuff, work->recvbuff, work->redOpArg,
+        0 * Proto::MaxGroupWidth, 0, 0, work);
+    sendFn(prims);
+  } else {
+    Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0> prims(
+        tid - nSend, nthreads - nSend, peers, nullptr, work->sendbuff, work->recvbuff,
+        work->redOpArg, 1 * Proto::MaxGroupWidth, 0, 0, work);
+    recvFn(prims);
+  }
+}
+
+// Fused RS step 0 + AG step 0 for loop l, on a FanSymmetric<1> Primitives towards partners[0].
+// Span 1 and C <= Cmax, so every range is exactly one piece. Per connection the order is
+// send: partial, final / recv: partial, final, on both ends.
+template <typename Prims>
+__device__ __forceinline__ void bineArFused0(Prims& prims, const BineArGeom& g, int64_t base,
+                                             int64_t end, int nRanks, int l, int x, bool first) {
+  int64_t oX, oO;
+  const int nX = bineArPiece(g, base, end, nRanks, l, x, 1, 0, &oX);
+  const int nO = bineArPiece(g, base, end, nRanks, l, x ^ 1, 1, 0, &oO);
+  if (first) {   // S == 1: nothing reduced yet, both operands still in sendbuff
+    prims.send(oO, nO);
+    prims.recvReduceCopySend(oX, oX, nX, /*postOp=*/true);
+  } else {
+    prims.sendFromOutput(oO, nO);
+    prims.recvReduceCopySendFromOutput(oX, oX, nX, /*postOp=*/true);
+  }
+  prims.recv(oO, nO);
+}
+
+// ---------------------------------------------------------------------------
+// Bulk-synchronous (NCCL_BINE_VARIANT=BUTTERFLY, any protocol): one step at a time, all loops.
+// ---------------------------------------------------------------------------
 template <typename T, typename RedOp, typename Proto>
-__device__ __forceinline__ void runBineSend(int tid, int nthreads,
-                                            ncclDevWorkColl *work) {
+__device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkColl *work) {
   ncclBine *bine = &ncclShmem.channel.bine;
-  const int steps  = bine->nDoublingSteps;   // nRanks == 1 << steps
+  const int S      = bine->nDoublingSteps;   // nRanks == 1 << S
+  const int nRanks = ncclShmem.comm.nRanks;
+  const int rank   = ncclShmem.comm.rank;
+
+  ssize_t gridOffset, channelCount, chunkCount;
+  ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr,
+                  &gridOffset, &channelCount, &chunkCount);
+  if (channelCount == 0) return;             // the proxy registers nothing either
+  if (S == 0) { bineArLocalCopy<T>(tid, nthreads, work, gridOffset, channelCount); return; }
+
+  const BineArGeom g = bineArGeom(channelCount, chunkCount, (int)sizeof(T), nRanks,
+                                  /*minLoops=*/1, /*minChunkElems=*/0);
+  const int64_t base = gridOffset, end = gridOffset + channelCount;
+  const int x = bineSendIndex(bine->index, rank, S);
+
+  // Ops over positions [a, a+span) for every loop, loop-major.
+  auto forRange = [&](int a, int span, auto fn) {
+    const int np = bineArPieces(g, span);
+    for (int l = 0; l < g.nLoops; ++l)
+      for (int k = 0; k < np; ++k) {
+        int64_t off;
+        const int n = bineArPiece(g, base, end, nRanks, l, a, span, k, &off);
+        fn((intptr_t)off, n);
+      }
+  };
+
+  // ---- 1. Reduce-scatter, kernel steps S-1 .. 1 ----
+  for (int s = S - 1; s >= 1; --s) {
+    const int partner = bineSendPartner(bine->partners, rank, s, S);
+    const int span  = 1 << s;
+    const int mine  = (x >> s) << s;   // A_s
+    const int other = mine ^ span;     // A_{s+1} \ A_s
+    const bool first = (s == S - 1);   // own contribution is still only in sendbuff
+    bineArSplit<T, RedOp, Proto>(tid, nthreads, work, partner,
+      [&](auto& prims) {
+        forRange(other, span, [&](intptr_t off, int n) {
+          if (first) prims.send(off, n);
+          else       prims.sendFromOutput(off, n);
+        });
+      },
+      [&](auto& prims) {
+        forRange(mine, span, [&](intptr_t off, int n) {
+          if (first) prims.recvReduceCopy(off, off, n);
+          else       prims.recvReduceCopyFromOutput(off, off, n);
+        });
+      });
+    bineArWorkBarrier(nthreads);       // step s-1 sends what step s reduced
+  }
+
+  // ---- 2. Fused RS step 0 + AG step 0 (same partner) ----
+  {
+    int peers[1] = {bineSendPartner(bine->partners, rank, 0, S)};
+    Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
+        tid, nthreads, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg,
+        0, 0, 0, work);
+    for (int l = 0; l < g.nLoops; ++l)
+      bineArFused0(prims, g, base, end, nRanks, l, x, /*first=*/S == 1);
+  }
+  bineArWorkBarrier(nthreads);
+
+  // ---- 3. Allgather, kernel steps 1 .. S-1 ----
+  for (int s = 1; s < S; ++s) {
+    const int partner = bineSendPartner(bine->partners, rank, s, S);
+    const int span  = 1 << s;
+    const int mine  = (x >> s) << s;
+    const int other = mine ^ span;
+    bineArSplit<T, RedOp, Proto>(tid, nthreads, work, partner,
+      [&](auto& prims) {
+        forRange(mine, span, [&](intptr_t off, int n) { prims.sendFromOutput(off, n); });
+      },
+      [&](auto& prims) {
+        forRange(other, span, [&](intptr_t off, int n) { prims.recv(off, n); });
+      });
+    bineArWorkBarrier(nthreads);       // step s+1 sends what step s received
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pipelined (NCCL_BINE_VARIANT=PAT + SEND, SIMPLE only)
+// ---------------------------------------------------------------------------
+// The bulk kernel above moves all loops through one step before the next step starts. Here
+// every step owns a thread group and its connection pair, and loops flow through the steps the
+// way chunks flow around a ring: step s of loop i overlaps step s-1 of loop i-1 and so on.
+// The steps talk to different peers over (for Bine) different links: the high, heavy steps are
+// intra-node, the low ones inter-node, so the bulk kernel's sum of per-step times becomes
+// roughly the max of per-link times.
+//
+// Units (one Primitives, one partner, one loop):
+//   RS_s(i)  s = S-1..1   needs RS_{s+1}(i)   (it sends / reduces what step s+1 reduced)
+//   F(i)     fused step 0 needs RS_1(i)
+//   AG_s(j)  s = 1..S-1   needs AG_{s-1}(j)   (A_s must be final)
+// and, inside the same group, AG_s(j) after RS_s(j) (AG_s overwrites what RS_s sent).
+// Give every unit a time
+//   tau(RS_s(i)) = i + S-1-s,  tau(F(i)) = i + S-1,  tau(AG_s(j)) = j + S-1+s.
+// Every dependency above points to tau-1, both partners of a step give the same unit the same
+// tau, and every group runs its units by increasing tau (ties: RS by descending step, F, AG by
+// ascending step). So the order on each connection is the same at both ends, and no wait can
+// be circular: the blocked unit with the smallest (tau, order) has its inputs done and its peer
+// in the same unit. Group s therefore keeps 2s loops of RS ahead of its AG: the depth of the
+// round trip s -> 0 -> s, the same software pipelining the ring gets from its single stream.
+//
+// Groups: G = min(S, BINE_AR_PIPE_MAX_GROUPS, warps). Steps S-G+1..S-1 get one group each,
+// steps 0..S-G share group 0 (lowest traffic). Warps are split proportionally to traffic, at
+// least one each (step s moves 2^s positions per loop and direction).
+// Cross-group ordering: per-step loop counters in warp 0's shared scratch (unused by SIMPLE
+// Primitives, PAT uses it the same way), release/acquire at CTA scope after a group barrier.
+struct BineArPipeFlags {
+  int rs[BINE_MAX_STEPS];   // RS_s loops completed
+  int ag[BINE_MAX_STEPS];   // AG_s loops completed (ag[0]: fused step)
+};
+
+__device__ __forceinline__ void bineArPipeWarps(int S, int G, int W, int* warps) {
+  const int lo = S - G;
+  int64_t w[BINE_AR_PIPE_MAX_GROUPS], frac[BINE_AR_PIPE_MAX_GROUPS], tot = 0;
+  for (int g = 0; g < G; ++g) {
+    w[g] = (g == 0) ? ((int64_t(1) << (lo + 1)) - 1) : (int64_t(1) << (g + lo));
+    tot += w[g];
+  }
+  const int64_t rem = W - G;
+  int used = 0;
+  for (int g = 0; g < G; ++g) {
+    const int64_t e = rem * w[g];
+    warps[g] = 1 + (int)(e / tot);
+    frac[g] = e % tot;
+    used += warps[g];
+  }
+  while (used < W) {   // largest remainder; at most G-1 rounds, ties go to the heavier group
+    int best = G - 1;
+    for (int g = G - 1; g >= 0; --g) if (frac[g] > frac[best]) best = g;
+    warps[best]++; frac[best] = -1; used++;
+  }
+}
+
+// Same named barrier and thread count as the group's Primitives::barrier().
+__device__ __forceinline__ void bineArGroupBarrier(int grp, int nthr) {
+  if (nthr == WARP_SIZE) __syncwarp();
+  else barrier_sync(15 - grp, nthr);
+}
+
+template <typename T, typename RedOp>
+__device__ __forceinline__ void runBineSendPipelined(int tid, int nthreads, ncclDevWorkColl *work) {
+  using Proto = ProtoSimple<1, 1>;
+  ncclBine *bine = &ncclShmem.channel.bine;
+  const int S      = bine->nDoublingSteps;
   const int nRanks = ncclShmem.comm.nRanks;
   const int rank   = ncclShmem.comm.rank;
 
@@ -193,100 +409,118 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
   ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr,
                   &gridOffset, &channelCount, &chunkCount);
   if (channelCount == 0) return;
+  if (S == 0) { bineArLocalCopy<T>(tid, nthreads, work, gridOffset, channelCount); return; }
 
-  // chunkSteps == 1: one block transfer must fit in exactly one FIFO step.
-  // The proxy must derive the same chunk size.
-  const ssize_t stepCount = (ssize_t)(Proto::calcBytePerStep() / sizeof(T));
-  if (chunkCount > stepCount) chunkCount = stepCount;
+  // Must match SaveProxyBineArButterfly.
+  const BineArGeom g = bineArGeom(channelCount, chunkCount, (int)sizeof(T), nRanks,
+                                  bineArPipeMinLoops(bine->arPipeLoopsPerStep, S),
+                                  bineArPipeMinChunkElems(bine->arPipeMinChunkBytes, (int)sizeof(T)));
+  const int64_t base = gridOffset, end = gridOffset + channelCount;
+  const int x = bineSendIndex(bine->index, rank, S);
 
-  const T *sendBuf = (const T *)work->sendbuff;
-  T *recvBuf = (T *)work->recvbuff;
+  // ---- thread groups ----
+  const int W = nthreads / WARP_SIZE;
+  int G = S < BINE_AR_PIPE_MAX_GROUPS ? S : BINE_AR_PIPE_MAX_GROUPS;
+  if (G > W) G = W;
+  const int lo = S - G;
+  int warps[BINE_AR_PIPE_MAX_GROUPS];
+  bineArPipeWarps(S, G, W, warps);
+  int gi = 0, gBeg = 0;
+  while (tid >= gBeg + warps[gi] * WARP_SIZE) { gBeg += warps[gi] * WARP_SIZE; ++gi; }
+  const int gTid = tid - gBeg;
+  const int gN   = warps[gi] * WARP_SIZE;
+  const int grp  = gi * Proto::MaxGroupWidth;
+  const int sLo  = (gi == 0) ? 0 : gi + lo;   // steps [sLo, sHi] belong to this group
+  const int sHi  = gi + lo;
 
-  // ---- 0. Seed the accumulator (sendbuff stays untouched) ----
-  if ((const void *)sendBuf != (void *)recvBuf) {
-    for (ssize_t e = tid; e < channelCount; e += nthreads)
-      recvBuf[gridOffset + e] = sendBuf[gridOffset + e];
-  }
-  __syncthreads();
-  if (steps == 0) return;
+  BineArPipeFlags* fl = (BineArPipeFlags*)ncclScratchForWarp(0);
+  for (int i = tid; i < BINE_MAX_STEPS; i += nthreads) { fl->rs[i] = 0; fl->ag[i] = 0; }
+  bineArWorkBarrier(nthreads);
 
-  const int myIdx = bineSendIndex(bine->index, rank, steps);
-  const bool useDirect = true; //(work->direct & (NCCL_P2P_READ | NCCL_P2P_WRITE)) ==
-                         //(NCCL_P2P_READ | NCCL_P2P_WRITE);
-
-  const ssize_t loopCount = (ssize_t)nRanks * chunkCount;
-  const ssize_t nLoops    = (channelCount + loopCount - 1) / loopCount;
-  const ssize_t chEnd     = gridOffset + channelCount;
-
-  // Offset and element count of block b in loop l (clipped to the channel slice, may be 0).
-  auto blk = [&](ssize_t l, int b, ssize_t &off) -> int {
-    off = gridOffset + l * loopCount + (ssize_t)b * chunkCount;
-    const ssize_t n = chEnd - off;
-    return (int)(n <= 0 ? 0 : (n < chunkCount ? n : chunkCount));
+  auto waitFor = [&](int* f, int v) {
+    if (gTid == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_block> a(*f);
+      int abortCache = 0, spins = 0;
+      while (a.load(cuda::memory_order_acquire) < v)
+        if (checkAbort(abortCache, 1, spins)) break;
+    }
+    bineArGroupBarrier(grp, gN);
   };
-
-  // One butterfly step with `partner`: one Primitives, span blocks per loop, all loops.
-  auto exchange = [&](int partner, int sendBeg, int recvBeg, int span,
-                      bool reduce, bool doPost) {
-    int peers[1] = {partner};
-    auto body = [&](auto &prim, bool direct) {
-      for (ssize_t l = 0; l < nLoops; ++l) {
-        for (int j = 0; j < span; ++j) {
-          ssize_t sOff, rOff;
-          const int sN = blk(l, sendBeg + j, sOff);
-          const int rN = blk(l, recvBeg + j, rOff);
-          if (direct) {
-            prim.directSendFromOutput(sOff, sN);
-            if (reduce) prim.directRecvReduceCopy(rOff, rOff, rN, doPost);
-            else        prim.directRecv(rOff, rN);
-          } else {
-            prim.sendFromOutput(sOff, sN);
-            if (reduce) prim.recvReduceCopy(rOff, rOff, rN, doPost);
-            else        prim.recv(rOff, rN);
-          }
-        }
-      }
-    };
-    if (useDirect) {
-      Primitives<T, RedOp, FanAsymmetric<1, 1>, 1, Proto, 0> prim(
-          tid, nthreads, peers, peers, recvBuf, recvBuf, work->redOpArg, 0, 0, 0, work);
-      body(prim, true);
-    } else {
-      Primitives<T, RedOp, FanAsymmetric<1, 1>, 0, Proto, 0> prim(
-          tid, nthreads, peers, peers, recvBuf, recvBuf, work->redOpArg, 0, 0, 0, work);
-      body(prim, false);
+  auto publish = [&](int* f, int v) {
+    bineArGroupBarrier(grp, gN);   // every thread of the group is done with this unit's data
+    if (gTid == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_block> a(*f);
+      a.store(v, cuda::memory_order_release);
     }
   };
 
-  // ---- 1. Reduce-scatter: halving, kernel steps steps-1 .. 0 ----
-  for (int s = steps - 1; s >= 0; --s) {
-    const int partner = bineSendPartner(bine->partners, rank, s, steps);
-    if (partner < 0 || partner == rank) continue;   // must match the proxy's skip condition
+  // Send and recv ranges of a unit have the same span, hence the same piece count: interleave
+  // them piece by piece on one FanSymmetric<1> Primitives (both ends do the same).
+  auto rsUnit = [&](int s, int i) {
+    const int span = 1 << s, mine = (x >> s) << s, other = mine ^ span;
+    const bool first = (s == S - 1);
+    if (!first) waitFor(&fl->rs[s + 1], i + 1);
+    {
+      int peers[1] = {bineSendPartner(bine->partners, rank, s, S)};
+      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
+          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
+      const int np = bineArPieces(g, span);
+      for (int k = 0; k < np; ++k) {
+        int64_t oS, oR;
+        const int nS = bineArPiece(g, base, end, nRanks, i, other, span, k, &oS);
+        const int nR = bineArPiece(g, base, end, nRanks, i, mine,  span, k, &oR);
+        if (first) { prims.send(oS, nS);           prims.recvReduceCopy(oR, oR, nR); }
+        else       { prims.sendFromOutput(oS, nS); prims.recvReduceCopyFromOutput(oR, oR, nR); }
+      }
+    }
+    publish(&fl->rs[s], i + 1);
+  };
+  auto fusedUnit = [&](int i) {
+    if (S > 1) waitFor(&fl->rs[1], i + 1);
+    {
+      int peers[1] = {bineSendPartner(bine->partners, rank, 0, S)};
+      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
+          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
+      bineArFused0(prims, g, base, end, nRanks, i, x, /*first=*/S == 1);
+    }
+    publish(&fl->ag[0], i + 1);
+  };
+  auto agUnit = [&](int s, int j) {
+    const int span = 1 << s, mine = (x >> s) << s, other = mine ^ span;
+    waitFor(&fl->ag[s - 1], j + 1);
+    {
+      int peers[1] = {bineSendPartner(bine->partners, rank, s, S)};
+      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
+          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
+      const int np = bineArPieces(g, span);
+      for (int k = 0; k < np; ++k) {
+        int64_t oS, oR;
+        const int nS = bineArPiece(g, base, end, nRanks, j, mine,  span, k, &oS);
+        const int nR = bineArPiece(g, base, end, nRanks, j, other, span, k, &oR);
+        prims.sendFromOutput(oS, nS);
+        prims.recv(oR, nR);
+      }
+    }
+    publish(&fl->ag[s], j + 1);
+  };
 
-    const int span       = 1 << s;
-    const int base       = (myIdx / (span << 1)) * (span << 1);
-    const bool keepLower = ((myIdx >> s) & 1) == 0;
-    const int sendBeg    = keepLower ? base + span : base;
-    const int recvBeg    = keepLower ? base : base + span;
-
-    exchange(partner, sendBeg, recvBeg, span, /*reduce=*/true, /*doPost=*/(s == 0));
-    __syncthreads();
+  const int nTau = g.nLoops + 2 * S - 2;
+  for (int tau = 0; tau < nTau; ++tau) {
+    for (int s = sHi; s >= sLo && s >= 1; --s) {            // RS, descending step
+      const int i = tau - (S - 1 - s);
+      if (i >= 0 && i < g.nLoops) rsUnit(s, i);
+    }
+    if (sLo == 0) {                                         // fused step 0
+      const int i = tau - (S - 1);
+      if (i >= 0 && i < g.nLoops) fusedUnit(i);
+    }
+    for (int s = (sLo > 1 ? sLo : 1); s <= sHi; ++s) {      // AG, ascending step
+      const int j = tau - (S - 1 + s);
+      if (j >= 0 && j < g.nLoops) agUnit(s, j);
+    }
   }
-
-  // ---- 2. Allgather: doubling, kernel steps 0 .. steps-1 ----
-  for (int s = 0; s < steps; ++s) {
-    const int partner = bineSendPartner(bine->partners, rank, s, steps);
-    if (partner < 0 || partner == rank) continue;
-
-    const int span       = 1 << s;
-    const int base       = (myIdx / (span << 1)) * (span << 1);
-    const bool keepLower = ((myIdx >> s) & 1) == 0;
-    const int sendBeg    = keepLower ? base : base + span;
-    const int recvBeg    = keepLower ? base + span : base;
-
-    exchange(partner, sendBeg, recvBeg, span, /*reduce=*/false, /*doPost=*/false);
-    __syncthreads();
-  }
+  // Nobody may reuse the flags (next work in the batch) while a slower group still reads them.
+  bineArWorkBarrier(nthreads);
 }
 
   template<typename T, typename RedOp, typename Proto>
@@ -987,6 +1221,10 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 };
 
 
+// Dispatch. Must match SaveProxyBine and ncclTransportBineConnect:
+//   TREE                      -> multiroot tree (any buffer management)
+//   PAT + SEND (SIMPLE)       -> pipelined butterfly
+//   other variant + SEND      -> bulk-synchronous butterfly (PAT falls back here for LL/LL128)
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
@@ -997,14 +1235,15 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPL
     // Same chunkSteps=1 hack as the RS/AG specializations.
     using Proto = ProtoSimple<1, 1>;
 
-    if (bufferManagement == SEND)
-      runBineSend<T, RedOp, Proto>(tid, nthreads, work);
-    else if (bineVar == TREE)
+    if (bineVar == TREE)
       runBineTree<T, RedOp, Proto>(tid, nthreads, work);
-    else {
-      // Connect/SaveProxyBine only register the tree phases for non-SEND, so there is no
-      // doubling connectivity here.
-      assert(false && "Bine AllReduce doubling path requires SEND or TREE");
+    else if (bufferManagement == SEND) {
+      if (bineArPipelined(bineVar, /*simpleProto=*/true))
+        runBineSendPipelined<T, RedOp>(tid, nthreads, work);
+      else
+        runBineSend<T, RedOp, Proto>(tid, nthreads, work);
+    } else {
+      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
     }
   }
 };
@@ -1016,14 +1255,12 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL> {
     const ncclBineVariant_t bineVar = bine->variant;
     const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
 
-    if (bufferManagement == SEND)
-      runBineSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-    else if (bineVar == TREE)
+    if (bineVar == TREE)
       runBineTree<T, RedOp, ProtoLL>(tid, nthreads, work);
+    else if (bufferManagement == SEND)
+      runBineSend<T, RedOp, ProtoLL>(tid, nthreads, work);
     else {
-      // Connect/SaveProxyBine only register the tree phases for non-SEND, so there is no
-      // doubling connectivity here.
-      assert(false && "Bine AllReduce doubling path requires SEND or TREE");
+      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
     }
   }
 };
@@ -1035,14 +1272,12 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128
     const ncclBineVariant_t bineVar = bine->variant;
     const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
 
-    if (bufferManagement == SEND)
-      runBineSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-    else if (bineVar == TREE)
+    if (bineVar == TREE)
       runBineTree<T, RedOp, ProtoLL128>(tid, nthreads, work);
+    else if (bufferManagement == SEND)
+      runBineSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
     else {
-      // Connect/SaveProxyBine only register the tree phases for non-SEND, so there is no
-      // doubling connectivity here.
-      assert(false && "Bine AllReduce doubling path requires SEND or TREE");
+      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
     }
   }
 };

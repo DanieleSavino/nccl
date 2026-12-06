@@ -919,6 +919,16 @@ private:
     genericOp<1, 0, 1, 0, Input, Output>(inpIx, outIx, eltN, postOp);
   }
 
+  // INFO: [HLC] Reduce with a local operand read from the OUTPUT buffer. Unlike the Input
+  // variants these do not apply RedOp's preOp (PreOpSrcs is only set for Input), so a partial
+  // result kept in recvbuff is not scaled again (PreMulSum / ncclAvg). Used by Bine AllReduce.
+  __device__ __forceinline__ void recvReduceCopyFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
+    genericOp<0, 0, 1, 0, Output, Output>(srcIx, outIx, eltN, postOp);
+  }
+  __device__ __forceinline__ void recvReduceCopySendFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
+    genericOp<0, 0, 1, 1, Output, Output>(srcIx, outIx, eltN, postOp);
+  }
+
   __device__ __forceinline__ void recvReduceSend(intptr_t inpIx, int eltN, bool postOp=false) {
     genericOp<0, 0, 1, 1, Input, -1>(inpIx, -1, eltN, postOp);
   }

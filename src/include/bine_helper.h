@@ -92,6 +92,97 @@ static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingStep
   }
 }
 
+// ---------------------------------------------------------------------------
+// AllReduce butterfly (SEND) geometry
+// ---------------------------------------------------------------------------
+// Shared by the kernels (device/all_reduce.h) and the proxy (SaveProxyBineArButterfly): both
+// derive the per-connection op count from these functions, so they must stay identical.
+//
+// A channel slice of channelCount elements is cut into nLoops loops of nRanks positions of C
+// elements each: position p of loop l starts at (l*nRanks + p)*C, the tail is clipped to the
+// slice. A run of `span` consecutive positions inside one loop is contiguous and moves as
+// bineArPieces(span) ops of <= Cmax (= chunkCount, <= one FIFO step) elements. Ops that fall
+// past the end of the slice are still issued, with 0 elements, so counts depend on geometry only.
+//
+// Pipelined variant (PAT + SEND, SIMPLE only): more, smaller loops so that consecutive steps
+// can overlap (see runBineSendPipelined). Loops are never made smaller than minChunk.
+#ifndef BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP
+#define BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP 4
+#endif
+#ifndef BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES
+#define BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES 8192
+#endif
+// One thread group per step at most; ProtoSimple groups are 2 wide and use named barriers
+// 15-2g / 14-2g, so 7 groups use ids 15..2. Barrier 1 is the work-wide barrier, 0 is __syncthreads.
+#ifndef BINE_AR_PIPE_MAX_GROUPS
+#define BINE_AR_PIPE_MAX_GROUPS 7
+#endif
+
+struct BineArGeom {
+  int64_t C;      // elements per position per loop
+  int64_t Cmax;   // max elements per op (chunkCount)
+  int nLoops;
+};
+
+BINE_HD bool bineArPipelined(ncclBineVariant_t variant, bool simpleProto) {
+  return variant == PAT && simpleProto;
+}
+
+BINE_HD int bineArPipeMinLoops(int loopsPerStep, int doublingSteps) {
+  const int l = loopsPerStep > 0 ? loopsPerStep : BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP;
+  return l * (doublingSteps > 0 ? doublingSteps : 1);
+}
+
+BINE_HD int64_t bineArPipeMinChunkElems(int minChunkBytes, int eltSize) {
+  const int b = minChunkBytes > 0 ? minChunkBytes : BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES;
+  const int64_t e = (int64_t)b / eltSize;
+  return e > 0 ? e : 1;
+}
+
+// minLoops <= 1 gives the fewest, largest loops (bulk-synchronous butterfly).
+BINE_HD BineArGeom bineArGeom(int64_t channelCount, int64_t chunkCount, int eltSize, int nRanks,
+                              int minLoops, int64_t minChunkElems) {
+  BineArGeom g;
+  g.Cmax = chunkCount > 0 ? chunkCount : 1;
+  const int64_t perLoop = (int64_t)nRanks * g.Cmax;
+  int64_t nl = (channelCount + perLoop - 1) / perLoop;
+  if (nl < 1) nl = 1;
+  if (minLoops > nl) {
+    const int64_t mc = minChunkElems > 0 ? minChunkElems : 1;
+    int64_t cap = channelCount / ((int64_t)nRanks * mc);   // loops that keep C >= minChunk
+    if (cap > minLoops) cap = minLoops;
+    if (cap > nl) nl = cap;
+  }
+  g.nLoops = (int)nl;
+  // nl >= ceil(channelCount / (nRanks*Cmax)), so ceil(channelCount / (nl*nRanks)) <= Cmax and
+  // nl*nRanks*C >= channelCount still holds after clamping to Cmax.
+  const int64_t align = eltSize < 16 ? 16 / eltSize : 1;
+  int64_t c = (channelCount + nl * nRanks - 1) / (nl * nRanks);
+  c = (c + align - 1) / align * align;
+  if (c > g.Cmax) c = g.Cmax;
+  if (c < 1) c = 1;
+  g.C = c;
+  return g;
+}
+
+// Ops needed to move `span` consecutive positions of one loop.
+BINE_HD int bineArPieces(const BineArGeom& g, int span) {
+  return (int)(((int64_t)span * g.C + g.Cmax - 1) / g.Cmax);
+}
+
+// Piece k of positions [a, a+span) in loop l: writes the element offset (relative to the slice
+// start `base`, absolute in the buffer) and returns the element count, 0 past `end`.
+BINE_HD int bineArPiece(const BineArGeom& g, int64_t base, int64_t end, int nRanks,
+                        int l, int a, int span, int k, int64_t* off) {
+  const int64_t len = (int64_t)span * g.C;
+  const int64_t o = (int64_t)k * g.Cmax;
+  *off = base + ((int64_t)l * nRanks + a) * g.C + o;
+  int64_t n = len - o < g.Cmax ? len - o : g.Cmax;
+  const int64_t avail = end - *off;
+  if (n > avail) n = avail > 0 ? avail : 0;
+  return (int)n;
+}
+
 #ifndef BINE_AR_MAX_FAN
   // Max children per rank = max fan the Primitives templates support.
   // Stock NCCL (device.h) defines NCCL_MAX_DIRECT_ARITY 7; fall back to 7 if
