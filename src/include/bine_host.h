@@ -51,6 +51,10 @@ static inline void bineKernelPeers(const ncclBineTables& t, int rank, int channe
   case BINE_KERNEL_AR_RD:
     addPartners(false);
     break;
+  case BINE_KERNEL_AR_HIER:                 // local GPUs + same-local-index GPUs of partner nodes
+    for (int i = 0; i < t.hier.nLocal - 1; ++i) add(t.hier.localPeers[i]);
+    for (int s = 0; s < t.hier.S; ++s) add(t.hier.partner[s]);
+    break;
   default:
     break;
   }

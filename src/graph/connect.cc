@@ -304,6 +304,46 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
   }
   h->S = d->S = S;
 
+  // ---- 2b. hierarchy (NCCL_BINE_VARIANT=HIER): node-level Bine butterfly ----
+  struct ncclBineHier* hi = &h->hier;
+  memset(hi, 0, sizeof(*hi));
+  for (int i = 0; i < BINE_AR_MAX_FAN; ++i) hi->localPeers[i] = -1;
+  for (int i = 0; i < BINE_MAX_STEPS; ++i) hi->partner[i] = -1;
+  {
+    const int nNodes = comm->nNodes, L = comm->localRanks;
+    bool ok = nNodes >= 1 && is_pow_2(nNodes) && L >= 1 && L - 1 <= BINE_AR_MAX_FAN &&
+              comm->nodeRanks != nullptr;
+    for (int n = 0; ok && n < nNodes; ++n) ok = (comm->nodeRanks[n].localRanks == L);
+    const int hS = ok ? log2i(nNodes) : 0;
+    if (ok && hS > BINE_MAX_STEPS) ok = false;
+    if (ok) {
+      const int node = comm->node, li = comm->localRank;
+      hi->nLocal = L;
+      hi->localIdx = li;
+      hi->S = hS;
+      for (int i = 0; i < L - 1; ++i)
+        hi->localPeers[i] = comm->nodeRanks[node].localRankToRank[i < li ? i : i + 1];
+      if (hS > 0) {
+        int* np = ncclMemoryStackAlloc<int>(&comm->memPermanent, (size_t)nNodes * hS);
+        int* ni = ncclMemoryStackAlloc<int>(&comm->memPermanent, nNodes);
+        int* no = ncclMemoryStackAlloc<int>(&comm->memPermanent, nNodes);
+        ncclGetBineButterflyDdbl(nNodes, hS, np, ni, no);
+        hi->x = bineSendIndex(ni, node, hS);
+        for (int st = 0; st < hS; ++st)
+          hi->partner[st] = comm->nodeRanks[bineSendPartner(np, node, st, hS)].localRankToRank[li];
+      }
+      hi->ok = 1;
+    }
+    if (variant == HIER && !hi->ok)
+      INFO(NCCL_INIT, "Bine: HIER unavailable (%d nodes, %d local ranks on this node): needs the same "
+           "number of GPUs (<= %d) on every node and a power-of-two node count", nNodes, L,
+           BINE_AR_MAX_FAN + 1);
+  }
+  struct ncclBineHier* dHier = nullptr;
+  NCCLCHECK(ncclCudaCalloc(&dHier, 1, comm->memManager));
+  ncclCommPushCudaFree(comm, dHier);
+  NCCLCHECK(ncclCudaMemcpy(dHier, hi, 1));
+
   // ---- 3. channels ----
   for (int c = 0; c < MAXCHANNELS; ++c) {
     struct ncclBine* b = &comm->channels[c].bine;
@@ -316,6 +356,8 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
     b->order = d->order;
     b->bufferManagement = bufMgmt;
     b->variant = variant;
+    b->hierOk = h->hier.ok;
+    b->hier = dHier;
   }
 
   const int r = comm->rank;

@@ -1440,7 +1440,7 @@ template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineAllGather(int tid, int nthreads, ncclDevWorkColl *work) {
   const ncclBine *bine = &ncclShmem.channel.bine;
   switch (bineKernelFor(ncclFuncAllGather, bine->variant, bine->bufferManagement, Proto::Id,
-                        bine->nDoublingSteps)) {
+                        bine->nDoublingSteps, bine->hierOk)) {
   case BINE_KERNEL_TREE:
     runBineTree<T, RedOp, Proto>(tid, nthreads, work);
     break;

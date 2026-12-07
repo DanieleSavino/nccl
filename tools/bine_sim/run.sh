@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the host-side Bine simulator (no GPU, no allocation needed).
-#   sim_ar : AllReduce butterflies (device/all_reduce.h: runBineSend, runBineRecDoubling) + proxy counts
+#   sim_ar : AllReduce kernels (device/all_reduce.h: runBineSend, runBineRecDoubling, runBineHier)
+#            + proxy counts
 #   tools/bine_sim/run.sh            build + run (expect "0 failures")
 #   tools/bine_sim/run.sh --mutate   also check that seeded bugs are caught
 # Needs build/include (nccl.h etc.), i.e. at least one prior `make` configure/build.
@@ -34,9 +35,15 @@ mut() {
 mut "preOp twice (Input src in later RS)" 's/first ? RRC_IN : RRC_OUT/RRC_IN/g'
 mut "postOp missing in fused"             's/p.push_back({first ? RRCS_IN : RRCS_OUT, peer, oX, oX, nX, true/p.push_back({first ? RRCS_IN : RRCS_OUT, peer, oX, oX, nX, false/'
 mut "proxy undercounts"                   's/: 2L \* g.nLoops \* bineArPieces/: 2L * (g.nLoops > 1 ? g.nLoops - 1 : 1) * bineArPieces/'
-mut "AG step sends the wrong half"        's/addRange(snd, SEND_OUT, sim.px(r, s), g, sim, l, mine, span);/addRange(snd, SEND_OUT, sim.px(r, s), g, sim, l, other, span);/'
+mut "AG step sends the wrong half"        's/addRange(snd, SEND_OUT, G.partner\[s\], g, G, l, mine, span);/addRange(snd, SEND_OUT, G.partner[s], g, G, l, other, span);/'
 mut "RD: preOp again in later steps"      's/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/p.push_back({RRC_IN, peer, off, off, n, last});/'
 mut "RD: postOp in every step"            's/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, true});/'
 mut "RD: proxy undercounts"               's/long n = rd ? (long)((N + chunk - 1) \/ chunk)/long n = rd ? (long)(N \/ chunk)/'
 mut "RD: overwrite before send"           's/      p.push_back({first ? SEND_IN : SEND_OUT, peer, off, off, n, false});/      p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/'
+mut "HIER: inter-node reads sendbuff"     's/G.S = H.hS; G.R = H.nNodes; G.fromOutput = H.L > 1;/G.S = H.hS; G.R = H.nNodes; G.fromOutput = false;/'
+mut "HIER: postOp also intra-node"        's|/\*post=\*/H.hS == 0 \&\& i == L - 2|/*post=*/i == L - 2|'
+mut "HIER: scatter ignores skip"          's/static int hierSegOf(int r, int i, int L) { int li = r % L; return i < li ? i : i + 1; }/static int hierSegOf(int r, int i, int L) { return i; }/'
+mut "HIER: proxy undercounts intra"       's/pSend\[{r, q}\] += 2L \* hg.nChunks;/pSend[{r, q}] += hg.nChunks;/'
+mut "HIER rounds: receive from wrong peer" 's/const int to = (li + q) % L, from = (li - q + L) % L;/const int to = (li + q) % L, from = (li + q) % L;/'
+mut "HIER rounds: preOp in every round"    's/const OpK kk = !rs ? RECV : (q == 1 ? RRC_IN : RRC_OUT);/const OpK kk = !rs ? RECV : RRC_IN;/'
 rm -f "$HERE/mut.cc" "$HERE/mut"

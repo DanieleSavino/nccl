@@ -105,7 +105,7 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
   for (ncclFunc_t coll : colls)
     for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto)
       if (comm->bandwidths[coll][NCCL_ALGO_BINE][proto] > 0.0f &&
-          bineKernelFor(coll, var, bm, proto, t.S) == BINE_KERNEL_NONE)
+          bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok) == BINE_KERNEL_NONE)
         INFO(NCCL_INIT, "Bine: %s / %s is not supported with variant %s and buffer management %s",
              ncclFuncToString(coll), ncclProtoToString(proto), ncclBineVariantToString(var),
              ncclBineBufferManagementToString(bm));
@@ -116,7 +116,7 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
     for (ncclFunc_t coll : colls)
       for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto) {
         if (comm->bandwidths[coll][NCCL_ALGO_BINE][proto] <= 0.0f) continue;
-        const ncclBineKernel_t k = bineKernelFor(coll, var, bm, proto, t.S);
+        const ncclBineKernel_t k = bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok);
         if (k != BINE_KERNEL_NONE) bineKernelPeers(t, comm->rank, c, coll, k, bm, peers);
       }
     if (peers.empty()) continue;

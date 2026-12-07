@@ -2435,7 +2435,8 @@ static ncclResult_t calcCollChunking(
     const struct ncclBine& b = comm->channels[0].bine;
     const ncclFunc_t coll = (ncclFunc_t)proxyOp->coll;
     const ncclBineKernel_t k = bineKernelFor(coll, b.variant, b.bufferManagement,
-                                             proxyOp->protocol, comm->bineHost.S);
+                                             proxyOp->protocol, comm->bineHost.S,
+                                             comm->bineHost.hier.ok);
     int nPeers = 2 * comm->bineHost.S;                  // rooted: one tree, up to S neighbours
     if (k != BINE_KERNEL_ROOTED && k != BINE_KERNEL_NONE) {
       std::vector<int> peers;

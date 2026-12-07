@@ -49,10 +49,16 @@ static inline ncclResult_t ncclBineBufferManagementFromString(const char* str, n
 //             allgather (large vectors), BLOCK_BY_BLOCK = recursive doubling, the whole vector at
 //             every step (small vectors, paper Sec. 4.4).
 // PAT       : AG: butterfly driven by the PAT scheduler thread (SIMPLE). Elsewhere: BUTTERFLY.
+// HIER      : AllReduce, topology aware (paper Sec. 6, any protocol): intra-node reduce-scatter, Bine
+//             allreduce between the GPUs with the same local index of every node (SEND: RS+AG
+//             butterfly, BLOCK_BY_BLOCK: recursive doubling), intra-node allgather.
+//             Needs the same number of GPUs on every node and a power-of-two node count.
+//             Elsewhere: BUTTERFLY.
 typedef enum {
   TREE,
   BUTTERFLY,
   PAT,
+  HIER,
 } ncclBineVariant_t;
 
 static inline const char* ncclBineVariantToString(ncclBineVariant_t val) {
@@ -60,6 +66,7 @@ static inline const char* ncclBineVariantToString(ncclBineVariant_t val) {
     case TREE:      return "TREE";
     case BUTTERFLY: return "BUTTERFLY";
     case PAT:       return "PAT";
+    case HIER:      return "HIER";
     default:        return "UNKNOWN";
   }
 }
@@ -68,12 +75,35 @@ static inline ncclResult_t ncclBineVariantFromString(const char* str, ncclBineVa
   if      (strcmp(str, "TREE") == 0)      *val = TREE;
   else if (strcmp(str, "BUTTERFLY") == 0) *val = BUTTERFLY;
   else if (strcmp(str, "PAT") == 0)       *val = PAT;
+  else if (strcmp(str, "HIER") == 0)      *val = HIER;
   else {
     WARN("Unknown NCCL_BINE_VARIANT value: %s", str);
     return ncclInvalidArgument;
   }
   return ncclSuccess;
 }
+
+#ifndef BINE_AR_MAX_FAN
+  // Max children per rank = max fan the Primitives templates support.
+  #if defined(NCCL_MAX_DIRECT_ARITY)
+    #define BINE_AR_MAX_FAN NCCL_MAX_DIRECT_ARITY
+  #else
+    #define BINE_AR_MAX_FAN 7
+  #endif
+#endif
+
+// Topology-aware AllReduce (NCCL_BINE_VARIANT=HIER): this rank's place in the node hierarchy.
+// Same on every channel; filled by ncclBineInit, kept in the host tables (proxy, transport) and
+// in ncclBine (device).
+struct ncclBineHier {
+  int ok;                             // uniform GPUs per node, power-of-two node count, fan fits
+  int nLocal;                         // GPUs per node
+  int localIdx;                       // my local index = the segment I own
+  int S;                              // log2(nNodes)
+  int x;                              // position of my node in the node-level Bine butterfly
+  int partner[BINE_MAX_STEPS];        // global rank of the inter-node partner, kernel step order
+  int localPeers[BINE_AR_MAX_FAN];    // the other GPUs of my node by local index, -1 padded
+};
 
 // Schedule tables, one set per communicator (identical for every channel). The communicator
 // keeps a host copy (proxy, transport) and a device copy (pointed to by ncclDevChannel::bine).
@@ -86,6 +116,7 @@ struct ncclBineTables {
   int* dhlvPartners;        // distance-halving partners       [nRanks * S]
   int* index;               // rank -> nu(rank) (bineSendIndex) [nRanks]
   int* order;               // inverse of index (bineSendOrder) [nRanks]
+  struct ncclBineHier hier; // HIER layout of this rank (host copy)
 };
 
 // Returns the number of steps per loop for a given collective (enqueue: proxy nsteps estimate).
@@ -104,14 +135,6 @@ static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingStep
   }
 }
 
-#ifndef BINE_AR_MAX_FAN
-  // Max children per rank = max fan the Primitives templates support.
-  #if defined(NCCL_MAX_DIRECT_ARITY)
-    #define BINE_AR_MAX_FAN NCCL_MAX_DIRECT_ARITY
-  #else
-    #define BINE_AR_MAX_FAN 7
-  #endif
-#endif
 
 // ---------------------------------------------------------------------------
 // Kernel selection: the ONE place that decides which kernel runs.
@@ -126,6 +149,7 @@ typedef enum {
   BINE_KERNEL_BUTTERFLY,  // bulk-synchronous butterfly; buffer management picks the kernel
   BINE_KERNEL_PAT,        // AG: PAT-scheduler butterfly (SIMPLE); buffer management picks the algo
   BINE_KERNEL_AR_RD,      // AR: recursive doubling, whole vector per step (BLOCK_BY_BLOCK)
+  BINE_KERNEL_AR_HIER,    // AR: intra RS + inter-node Bine allreduce + intra AG (HIER)
 } ncclBineKernel_t;
 
 static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
@@ -135,13 +159,15 @@ static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
     case BINE_KERNEL_BUTTERFLY: return "BUTTERFLY";
     case BINE_KERNEL_PAT:       return "PAT";
     case BINE_KERNEL_AR_RD:     return "RECURSIVE_DOUBLING";
+    case BINE_KERNEL_AR_HIER:   return "HIERARCHICAL";
     default:                    return "NONE";
   }
 }
 
-// S = nDoublingSteps (nRanks == 1 << S, Bine is disabled otherwise).
+// S = nDoublingSteps (nRanks == 1 << S, Bine is disabled otherwise). hierOk = ncclBineHier::ok.
 BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
-                                       ncclBineBufferManagement_t bm, int proto, int S) {
+                                       ncclBineBufferManagement_t bm, int proto, int S,
+                                       int hierOk) {
   if (S <= 0) return BINE_KERNEL_NONE;
   const bool simple = (proto == NCCL_PROTO_SIMPLE);
   switch (coll) {
@@ -150,6 +176,10 @@ BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
     return BINE_KERNEL_ROOTED;
   case ncclFuncAllReduce:
     if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
+    if (var == HIER) {
+      if (!hierOk || (bm != SEND && bm != BLOCK_BY_BLOCK)) return BINE_KERNEL_NONE;
+      return BINE_KERNEL_AR_HIER;
+    }
     if (bm == SEND) return BINE_KERNEL_BUTTERFLY;
     if (bm == BLOCK_BY_BLOCK) return BINE_KERNEL_AR_RD;
     return BINE_KERNEL_NONE;
@@ -214,6 +244,44 @@ BINE_HD int bineArPiece(const BineArGeom& g, int64_t base, int64_t end, int nRan
   const int64_t avail = end - *off;
   if (n > avail) n = avail > 0 ? avail : 0;
   return (int)n;
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical AllReduce (BINE_KERNEL_AR_HIER) intra-node geometry
+// ---------------------------------------------------------------------------
+// The channel slice is cut into nLocal segments of `seg` elements (16 B aligned; the last ones
+// are clipped or empty); local GPU i owns segment i. The intra-node reduce-scatter and allgather
+// move columns [k*C, k*C + C) of every segment per op: nChunks ops per local peer and direction
+// in each of the two phases. The inter-node phase runs the AR butterfly geometry (bineArGeom)
+// or recursive doubling on the owned segment, among nNodes = 1 << hier.S ranks.
+struct BineHierGeom {
+  int64_t seg;    // elements per segment
+  int64_t C;      // columns per op
+  int nChunks;
+};
+
+BINE_HD BineHierGeom bineHierGeom(int64_t channelCount, int64_t chunkCount, int eltSize, int nLocal) {
+  BineHierGeom g;
+  const int64_t align = eltSize < 16 ? 16 / eltSize : 1;
+  int64_t seg = (channelCount + nLocal - 1) / nLocal;
+  seg = (seg + align - 1) / align * align;
+  g.seg = seg > 0 ? seg : 1;
+  g.C = chunkCount > 0 ? chunkCount : 1;
+  if (g.C > g.seg) g.C = g.seg;
+  g.nChunks = (int)((g.seg + g.C - 1) / g.C);
+  return g;
+}
+
+// Elements of segment i that lie inside the slice.
+BINE_HD int64_t bineHierSegLen(const BineHierGeom& g, int64_t channelCount, int i) {
+  const int64_t s = channelCount - (int64_t)i * g.seg;
+  return s <= 0 ? 0 : (s < g.seg ? s : g.seg);
+}
+
+// Elements of segment i moved by op k (0 past the end of the slice).
+BINE_HD int bineHierOpElems(const BineHierGeom& g, int64_t channelCount, int i, int k) {
+  const int64_t s = bineHierSegLen(g, channelCount, i) - (int64_t)k * g.C;
+  return (int)(s <= 0 ? 0 : (s < g.C ? s : g.C));
 }
 
 // Root of the tree used by channel `channelId`.
