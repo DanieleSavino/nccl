@@ -156,19 +156,8 @@ struct ncclChannel {
   struct ncclTree collnetChain;
   struct ncclDirect collnetDirect;
 
-  // INFO: [HLC] Added bine channels.
-  int* bineSend;
-  int* bineRecv;
-  int* devBineSend;
-  int* devBineRecv;
-  int* binePartner;
-  int* dhlvBinePartner;
-  int* bineIndex;
-  int* bineOrder;
-  int* devBinePartner;
-  int* devDhlvBinePartner;
-  int* devBineIndex;
-  int* devBineOrder;
+  // INFO: [HLC] Bine: host copy of what ncclDevChannel::bine holds (device table pointers and
+  // the configuration). Filled by ncclBineInit; the tables themselves live in ncclComm.
   struct ncclBine bine;
 
   struct ncclNvls nvls;
@@ -554,19 +543,10 @@ struct ncclComm {
   bool peerInfoValid;
   float minNetBw;
 
-  // INFO: [HLC] Added bine comms.
-  int* sharedBineSend;
-  int* sharedBineRecv;
-  int* sharedBinePartner;
-  int* sharedBineDhlvPartner;
-  int* sharedBineIndex;
-  int* sharedBineOrder;
-  int* sharedDevBineSend;
-  int* sharedDevBineRecv;
-  int* sharedDevBinePartner;
-  int* sharedDevDhlvBinePartner;
-  int* sharedDevBineIndex;
-  int* sharedDevBineOrder;
+  // INFO: [HLC] Bine schedule tables, shared by all channels (ncclBineInit, graph/connect.cc).
+  // bineHost.S == 0 means Bine is unavailable on this communicator.
+  struct ncclBineTables bineHost;   // proxy, transport, enqueue
+  struct ncclBineTables bineDev;    // kernels (through ncclDevChannel::bine)
 
   ncclNet_t* ncclNet;
   void* netContext;

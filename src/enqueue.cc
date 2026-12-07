@@ -12,7 +12,7 @@
 #include "bootstrap.h"
 #include "channel.h"
 #include "cudawrap.h"
-#include "include/bine_helper.h"
+#include "bine_host.h"
 #include "include/nccl_common.h"
 #include "profiler.h"
 #include "transport.h"
@@ -2430,85 +2430,19 @@ static ncclResult_t calcCollChunking(
     break;
   case ncclPatternBine:
   {
-    std::vector<int> sendPeers;
-    std::vector<int> recvPeers;
-
-    struct ncclChannel *channel = &comm->channels[0];
-
-    const int steps = channel->bine.nSteps;
-    const int doublingSteps = channel->bine.nDoublingSteps;
-
-    const bool hasHalving = steps > 0 && channel->bineSend != nullptr && channel->bineRecv != nullptr;
-    const bool hasDoubling = doublingSteps > 0 && (channel->binePartner != nullptr || channel->dhlvBinePartner != nullptr);
-
-    const int nRanks = comm->nRanks;
-    const int rank = comm->rank;
-
-    if (hasHalving && nRanks > 0)
-    {
-      const bool rootScoped = proxyOp->coll == ncclFuncBroadcast || proxyOp->coll == ncclFuncReduce;
-      const int rootCount = rootScoped ? 1 : nRanks;
-
-      for (int rIndex = 0; rIndex < rootCount; ++rIndex)
-      {
-        int root = (rootCount == 1) ? proxyOp->root : rIndex;
-        if (root < 0 || root >= nRanks)
-          continue;
-
-        for (int step = 0; step < steps; ++step)
-        {
-          int sendPeer = ncclBineTreeSend(channel->bineSend, nRanks, steps, root, rank, step);
-          int recvPeer = ncclBineTreeRecv(channel->bineRecv, nRanks, steps, root, rank, step);
-
-          if (sendPeer >= 0 && sendPeer != rank)
-            sendPeers.push_back(sendPeer);
-          if (recvPeer >= 0 && recvPeer != rank)
-            recvPeers.push_back(recvPeer);
-        }
-      }
+    // INFO: [HLC] Peers of the kernel SaveProxyBine registers for (channel 0; the other
+    // channels only rotate the tree root, which does not change the count).
+    const struct ncclBine& b = comm->channels[0].bine;
+    const ncclFunc_t coll = (ncclFunc_t)proxyOp->coll;
+    const ncclBineKernel_t k = bineKernelFor(coll, b.variant, b.bufferManagement,
+                                             proxyOp->protocol, comm->bineHost.S);
+    int nPeers = 2 * comm->bineHost.S;                  // rooted: one tree, up to S neighbours
+    if (k != BINE_KERNEL_ROOTED && k != BINE_KERNEL_NONE) {
+      std::vector<int> peers;
+      bineKernelPeers(comm->bineHost, comm->rank, 0, coll, k, b.bufferManagement, peers);
+      nPeers = (int)peers.size();
     }
-
-  const bool includeDoublingStage =
-        proxyOp->coll == ncclFuncAllReduce ||
-        proxyOp->coll == ncclFuncAllGather ||
-        proxyOp->coll == ncclFuncReduceScatter;
-
-  if (hasDoubling && includeDoublingStage && nRanks > 0)
-    {
-      for (int step = 0; step < doublingSteps; ++step)
-      {
-        // Extract peers from the distance-doubling table (AllGather / BLOCK_BY_BLOCK)
-        if (channel->binePartner != nullptr) {
-          int partner = channel->binePartner[rank * doublingSteps + step];
-          if (partner >= 0 && partner != rank) {
-            sendPeers.push_back(partner);
-            recvPeers.push_back(partner);
-          }
-        }
-
-        // Extract peers from the distance-halving table (DOUBLE_SEND ReduceScatter)
-        if (channel->dhlvBinePartner != nullptr) {
-          int partner = channel->dhlvBinePartner[rank * doublingSteps + step];
-          if (partner >= 0 && partner != rank) {
-            sendPeers.push_back(partner);
-            recvPeers.push_back(partner);
-          }
-        }
-      }
-    }
-
-    auto dedup = [](std::vector<int> &peers)
-    {
-      std::sort(peers.begin(), peers.end());
-      peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
-    };
-
-    dedup(sendPeers);
-    dedup(recvPeers);
-
-    int peerCount = (int)std::max(sendPeers.size(), recvPeers.size());
-
-    proxyOp->nPeers = std::max(1, peerCount);
+    proxyOp->nPeers = std::max(1, nPeers);
     break;
   }
   case ncclPatternSend:

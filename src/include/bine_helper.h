@@ -7,7 +7,8 @@
 #include <string.h>
 #include <algorithm>
 
-#pragma once
+#include "nccl_tuner.h"   // NCCL_PROTO_*
+
 #ifdef __CUDACC__
 #define BINE_HD __host__ __device__ __forceinline__
 #else
@@ -32,21 +33,20 @@ static inline const char* ncclBineBufferManagementToString(ncclBineBufferManagem
 }
 
 static inline ncclResult_t ncclBineBufferManagementFromString(const char* str, ncclBineBufferManagement_t* val) {
-  if (strcmp(str, "BLOCK_BY_BLOCK") == 0) {
-    *val = BLOCK_BY_BLOCK;
-  } else if (strcmp(str, "PERMUTATION") == 0) {
-    *val = PERMUTATION;
-  } else if (strcmp(str, "DOUBLE_SEND") == 0) {
-    *val = DOUBLE_SEND;
-  } else if (strcmp(str, "SEND") == 0) {
-    *val = SEND;
-  } else {
-    WARN("Unknown ncclBineBufferManagement_t value: %s", str);
+  if      (strcmp(str, "BLOCK_BY_BLOCK") == 0) *val = BLOCK_BY_BLOCK;
+  else if (strcmp(str, "PERMUTATION") == 0)    *val = PERMUTATION;
+  else if (strcmp(str, "DOUBLE_SEND") == 0)    *val = DOUBLE_SEND;
+  else if (strcmp(str, "SEND") == 0)           *val = SEND;
+  else {
+    WARN("Unknown NCCL_BINE_BUFFER_MANAGEMENT value: %s", str);
     return ncclInvalidArgument;
   }
   return ncclSuccess;
 }
 
+// TREE      : one fixed-root tree per channel (AR/AG/RS)
+// BUTTERFLY : bulk-synchronous butterfly, one step at a time
+// PAT       : AG: butterfly driven by the PAT scheduler thread (SIMPLE). Elsewhere: BUTTERFLY.
 typedef enum {
   TREE,
   BUTTERFLY,
@@ -55,28 +55,38 @@ typedef enum {
 
 static inline const char* ncclBineVariantToString(ncclBineVariant_t val) {
   switch (val) {
-    case TREE:     return "TREE";
+    case TREE:      return "TREE";
     case BUTTERFLY: return "BUTTERFLY";
-    case PAT:      return "PAT";
-    default:       return "UNKNOWN";
+    case PAT:       return "PAT";
+    default:        return "UNKNOWN";
   }
 }
 
 static inline ncclResult_t ncclBineVariantFromString(const char* str, ncclBineVariant_t* val) {
-  if (strcmp(str, "TREE") == 0) {
-    *val = TREE;
-  } else if (strcmp(str, "BUTTERFLY") == 0) {
-    *val = BUTTERFLY;
-  } else if (strcmp(str, "PAT") == 0) {
-    *val = PAT;
-  } else {
-    WARN("Unknown ncclBineVariant_t value: %s", str);
+  if      (strcmp(str, "TREE") == 0)      *val = TREE;
+  else if (strcmp(str, "BUTTERFLY") == 0) *val = BUTTERFLY;
+  else if (strcmp(str, "PAT") == 0)       *val = PAT;
+  else {
+    WARN("Unknown NCCL_BINE_VARIANT value: %s", str);
     return ncclInvalidArgument;
   }
   return ncclSuccess;
 }
 
-// Returns the number of steps per loop for a given collective.
+// Schedule tables, one set per communicator (identical for every channel). The communicator
+// keeps a host copy (proxy, transport) and a device copy (pointed to by ncclDevChannel::bine).
+struct ncclBineTables {
+  int nRanks;
+  int S;                    // log2(nRanks); 0 = Bine unavailable (nRanks not a power of two > 1)
+  int* send;                // halving tree, root-0 basis      [nRanks * S]
+  int* recv;                //                                  [nRanks * S]
+  int* partners;            // distance-doubling partners      [nRanks * S], paper step order
+  int* dhlvPartners;        // distance-halving partners       [nRanks * S]
+  int* index;               // rank -> nu(rank) (bineSendIndex) [nRanks]
+  int* order;               // inverse of index (bineSendOrder) [nRanks]
+};
+
+// Returns the number of steps per loop for a given collective (enqueue: proxy nsteps estimate).
 static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingSteps) {
   switch (coll) {
   case ncclFuncReduce:
@@ -92,6 +102,62 @@ static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingStep
   }
 }
 
+#ifndef BINE_AR_MAX_FAN
+  // Max children per rank = max fan the Primitives templates support.
+  #if defined(NCCL_MAX_DIRECT_ARITY)
+    #define BINE_AR_MAX_FAN NCCL_MAX_DIRECT_ARITY
+  #else
+    #define BINE_AR_MAX_FAN 7
+  #endif
+#endif
+
+// ---------------------------------------------------------------------------
+// Kernel selection: the ONE place that decides which kernel runs.
+// ---------------------------------------------------------------------------
+// The device dispatch (all_reduce.h, all_gather.h, reduce_scatter.h), the proxy (SaveProxyBine)
+// and the transport (ncclTransportBineConnect) all call this, so they cannot disagree on which
+// schedule a (collective, variant, buffer management, protocol) runs.
+typedef enum {
+  BINE_KERNEL_NONE = 0,   // unsupported combination (proxy and connect report it)
+  BINE_KERNEL_ROOTED,     // Broadcast / Reduce: halving tree rooted at the call's root
+  BINE_KERNEL_TREE,       // AR/AG/RS: one fixed-root tree per channel (ncclBineArRoot)
+  BINE_KERNEL_BUTTERFLY,  // bulk-synchronous butterfly; buffer management picks the kernel
+  BINE_KERNEL_PAT,        // AG: PAT-scheduler butterfly (SIMPLE); buffer management picks the algo
+} ncclBineKernel_t;
+
+static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
+  switch (k) {
+    case BINE_KERNEL_ROOTED:    return "ROOTED_TREE";
+    case BINE_KERNEL_TREE:      return "TREE";
+    case BINE_KERNEL_BUTTERFLY: return "BUTTERFLY";
+    case BINE_KERNEL_PAT:       return "PAT";
+    default:                    return "NONE";
+  }
+}
+
+// S = nDoublingSteps (nRanks == 1 << S, Bine is disabled otherwise).
+BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
+                                       ncclBineBufferManagement_t bm, int proto, int S) {
+  if (S <= 0) return BINE_KERNEL_NONE;
+  const bool simple = (proto == NCCL_PROTO_SIMPLE);
+  switch (coll) {
+  case ncclFuncBroadcast:
+  case ncclFuncReduce:
+    return BINE_KERNEL_ROOTED;
+  case ncclFuncAllReduce:
+    if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
+    if (bm != SEND) return BINE_KERNEL_NONE;
+    return BINE_KERNEL_BUTTERFLY;
+  case ncclFuncAllGather:
+  case ncclFuncReduceScatter:
+    if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
+    if (var == PAT && coll == ncclFuncAllGather && simple) return BINE_KERNEL_PAT;
+    return BINE_KERNEL_BUTTERFLY;
+  default:
+    return BINE_KERNEL_NONE;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // AllReduce butterfly (SEND) geometry
 // ---------------------------------------------------------------------------
@@ -103,56 +169,18 @@ static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingStep
 // slice. A run of `span` consecutive positions inside one loop is contiguous and moves as
 // bineArPieces(span) ops of <= Cmax (= chunkCount, <= one FIFO step) elements. Ops that fall
 // past the end of the slice are still issued, with 0 elements, so counts depend on geometry only.
-//
-// Pipelined variant (PAT + SEND, SIMPLE only): more, smaller loops so that consecutive steps
-// can overlap (see runBineSendPipelined). Loops are never made smaller than minChunk.
-#ifndef BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP
-#define BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP 4
-#endif
-#ifndef BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES
-#define BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES 8192
-#endif
-// One thread group per step at most; ProtoSimple groups are 2 wide and use named barriers
-// 15-2g / 14-2g, so 7 groups use ids 15..2. Barrier 1 is the work-wide barrier, 0 is __syncthreads.
-#ifndef BINE_AR_PIPE_MAX_GROUPS
-#define BINE_AR_PIPE_MAX_GROUPS 7
-#endif
-
 struct BineArGeom {
   int64_t C;      // elements per position per loop
   int64_t Cmax;   // max elements per op (chunkCount)
   int nLoops;
 };
 
-BINE_HD bool bineArPipelined(ncclBineVariant_t variant, bool simpleProto) {
-  return variant == PAT && simpleProto;
-}
-
-BINE_HD int bineArPipeMinLoops(int loopsPerStep, int doublingSteps) {
-  const int l = loopsPerStep > 0 ? loopsPerStep : BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP;
-  return l * (doublingSteps > 0 ? doublingSteps : 1);
-}
-
-BINE_HD int64_t bineArPipeMinChunkElems(int minChunkBytes, int eltSize) {
-  const int b = minChunkBytes > 0 ? minChunkBytes : BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES;
-  const int64_t e = (int64_t)b / eltSize;
-  return e > 0 ? e : 1;
-}
-
-// minLoops <= 1 gives the fewest, largest loops (bulk-synchronous butterfly).
-BINE_HD BineArGeom bineArGeom(int64_t channelCount, int64_t chunkCount, int eltSize, int nRanks,
-                              int minLoops, int64_t minChunkElems) {
+BINE_HD BineArGeom bineArGeom(int64_t channelCount, int64_t chunkCount, int eltSize, int nRanks) {
   BineArGeom g;
   g.Cmax = chunkCount > 0 ? chunkCount : 1;
   const int64_t perLoop = (int64_t)nRanks * g.Cmax;
   int64_t nl = (channelCount + perLoop - 1) / perLoop;
   if (nl < 1) nl = 1;
-  if (minLoops > nl) {
-    const int64_t mc = minChunkElems > 0 ? minChunkElems : 1;
-    int64_t cap = channelCount / ((int64_t)nRanks * mc);   // loops that keep C >= minChunk
-    if (cap > minLoops) cap = minLoops;
-    if (cap > nl) nl = cap;
-  }
   g.nLoops = (int)nl;
   // nl >= ceil(channelCount / (nRanks*Cmax)), so ceil(channelCount / (nl*nRanks)) <= Cmax and
   // nl*nRanks*C >= channelCount still holds after clamping to Cmax.
@@ -183,17 +211,6 @@ BINE_HD int bineArPiece(const BineArGeom& g, int64_t base, int64_t end, int nRan
   return (int)n;
 }
 
-#ifndef BINE_AR_MAX_FAN
-  // Max children per rank = max fan the Primitives templates support.
-  // Stock NCCL (device.h) defines NCCL_MAX_DIRECT_ARITY 7; fall back to 7 if
-  // the name differs in your tree.
-  #if defined(NCCL_MAX_DIRECT_ARITY)
-    #define BINE_AR_MAX_FAN NCCL_MAX_DIRECT_ARITY
-  #else
-    #define BINE_AR_MAX_FAN 7
-  #endif
-#endif
- 
 // Root of the tree used by channel `channelId`.
 // Spread roots over ranks so that different channels load different links:
 // bit-reversal of the channel id (0,16,8,24,... at 32 ranks) keeps the first

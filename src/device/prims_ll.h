@@ -393,8 +393,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
   __device__ void recv(intptr_t outIx, int eltN, bool postOp=false) {
     return LLGenericOp<1, 0, -1, Output>(-1, outIx, eltN, postOp);
   }
-  __device__ void recvReduceSend(intptr_t inpIx, int eltN) {
-    return LLGenericOp<1, 1, Input, -1>(inpIx, -1, eltN, false);
+  __device__ void recvReduceSend(intptr_t inpIx, int eltN, bool postOp=false) {
+    return LLGenericOp<1, 1, Input, -1>(inpIx, -1, eltN, postOp);
   }
   __device__ void recvReduceCopy(intptr_t inpIx, intptr_t outIx, int eltN, bool postOp=false) {
     return LLGenericOp<1, 0, Input, Output>(inpIx, outIx, eltN, postOp);
@@ -404,6 +404,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
   }
   __device__ void recvCopySend(intptr_t outIx, int eltN, bool postOp=false) {
     return LLGenericOp<1, 1, -1, Output>(-1, outIx, eltN, postOp);
+  }
+  // INFO: [HLC] Pure relay (Bine RS tree scatter), same as ProtoSimple::recvSend.
+  __device__ void recvSend(int eltN, bool postOp=false) {
+    return LLGenericOp<1, 1, -1, -1>(-1, -1, eltN, postOp);
   }
   __device__ void recvReduceCopySend(intptr_t inpIx, intptr_t outIx, int eltN, bool postOp=false) {
     return LLGenericOp<1, 1, Input, Output>(inpIx, outIx, eltN, postOp);

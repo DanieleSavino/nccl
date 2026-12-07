@@ -270,7 +270,7 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
   if (P.idle) return;
   const ssize_t count = P.count;
 
-  // Reduction happens in place in sendbuff, as before.
+  // Reduction happens in place in sendbuff, as before: the caller's input is overwritten.
   T *accumBuf = (T *)work->sendbuff;
   T *outputBuf = (T *)work->recvbuff;
 
@@ -292,17 +292,25 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
       const int rLo = max(recvBeg, P.ownLo), rHi = min(recvBeg + span, P.ownHi);
       const bool doPost = (s == 0);
 
+      // preOp (ncclAvg) must hit every input element exactly once: the first step reads the
+      // raw input (Input variants apply preOp), later steps read partial sums that already
+      // went through it (FromOutput variants, Output == accumBuf, do not). There is no direct
+      // FromOutput reduce, and both ends of a connection must agree on direct vs FIFO, so
+      // every op of this kernel is non-direct (like the AllReduce butterfly).
+      const bool first = (s == steps - 1);
       bineSendRecvSplit<T, RedOp, Proto>(
           tid, nthreads, work, accumBuf, accumBuf, accumBuf, accumBuf, partner,
           partner, sHi > sLo, rHi > rLo,
           [&](auto &prims) {
             bineForRange(sLo, sHi, P, [&](ssize_t off, int n) {
-              prims.directSendFromOutput(off, n);
+              if (first) prims.send(off, n);
+              else       prims.sendFromOutput(off, n);
             });
           },
           [&](auto &prims) {
             bineForRange(rLo, rHi, P, [&](ssize_t off, int n) {
-              prims.directRecvReduceCopy(off, off, n, doPost);
+              if (first) prims.recvReduceCopy(off, off, n, doPost);
+              else       prims.recvReduceCopyFromOutput(off, off, n, doPost);
             });
           });
     }
@@ -317,20 +325,20 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
         outputBuf[P.gridOffset + e] = mySeg[P.gridOffset + e];
     }
   } else {
+    // The send side reads the finished sum (preOp and postOp already applied): FromOutput.
     bineSendRecvSplit<T, RedOp, Proto>(
-        tid, nthreads, work, accumBuf, outputBuf, accumBuf, outputBuf,
+        tid, nthreads, work, accumBuf, accumBuf, accumBuf, outputBuf,
         redistTo, redistFrom, /*doSend=*/owns(myIdx), /*doRecv=*/owns(rank),
         [&](auto &prims) {
           for (ssize_t e = 0; e < P.channelCount; e += P.chunkCount) {
             const int n = (int)min(P.chunkCount, P.channelCount - e);
-            prims.directSend((ssize_t)myIdx * count + P.gridOffset + e,
-                             P.gridOffset + e, n);
+            prims.sendFromOutput((ssize_t)myIdx * count + P.gridOffset + e, n);
           }
         },
         [&](auto &prims) {
           for (ssize_t e = 0; e < P.channelCount; e += P.chunkCount) {
             const int n = (int)min(P.chunkCount, P.channelCount - e);
-            prims.directRecv(P.gridOffset + e, n);
+            prims.recv(P.gridOffset + e, n);   // non-direct on both ends (see above)
           }
         });
   }
@@ -1127,109 +1135,47 @@ struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_COLLNET_DIRECT, NC
   }
 };
 
+// Dispatch. bineKernelFor (bine_helper.h) is the same function SaveProxyBine and
+// ncclTransportBineConnect use, so kernel, proxy and connections always agree.
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runBineReduceScatter(int tid, int nthreads, ncclDevWorkColl *work) {
+  const ncclBine *bine = &ncclShmem.channel.bine;
+  switch (bineKernelFor(ncclFuncReduceScatter, bine->variant, bine->bufferManagement, Proto::Id,
+                        bine->nDoublingSteps)) {
+  case BINE_KERNEL_TREE:
+    runBineTree<T, RedOp, Proto>(tid, nthreads, work);
+    break;
+  case BINE_KERNEL_BUTTERFLY:
+    switch (bine->bufferManagement) {
+    case BLOCK_BY_BLOCK: runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work); break;
+    case PERMUTATION:    runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);  break;
+    case DOUBLE_SEND:    runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);   break;
+    case SEND:           runBineSend<T, RedOp, Proto>(tid, nthreads, work);         break;
+    default:             __trap();
+    }
+    break;
+  default:
+    __trap();   // SaveProxyBine already failed the launch for unsupported combinations
+  }
+}
+
 template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPLE>
-{
-  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work)
-  {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    using Proto = ProtoSimple<1, 1>;
-
-    if (bineVar == TREE) {
-      runBineTree<T, RedOp, Proto>(tid, nthreads, work);
-    }
-    else if (bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-        case BLOCK_BY_BLOCK:
-          runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work);
-          break;
-        case PERMUTATION:
-          runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);
-          break;
-        case DOUBLE_SEND:
-          runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);
-          break;
-        case SEND:
-          runBineSend<T, RedOp, Proto>(tid, nthreads, work);
-          break;
-        default:
-          assert(false && "Invalid Bine buffer management");
-          break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPLE> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineReduceScatter<T, RedOp, ProtoSimple<1, 1>>(tid, nthreads, work);   // chunkSteps = 1
   }
 };
 
 template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL>
-{
-  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work)
-  {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    if (bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-        case BLOCK_BY_BLOCK:
-          runBineBlockByBlock<T, RedOp, ProtoLL>(tid, nthreads, work);
-          break;
-        case PERMUTATION:
-          runBinePermutation<T, RedOp, ProtoLL>(tid, nthreads, work);
-          break;
-        case DOUBLE_SEND:
-          runBineDoubleSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-          break;
-        case SEND:
-          runBineSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-          break;
-        default:
-          assert(false && "Invalid Bine buffer management");
-          break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineReduceScatter<T, RedOp, ProtoLL>(tid, nthreads, work);
   }
 };
 
 template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128>
-{
-  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work)
-  {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    if (bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-        case BLOCK_BY_BLOCK:
-          runBineBlockByBlock<T, RedOp, ProtoLL128>(tid, nthreads, work);
-          break;
-        case PERMUTATION:
-          runBinePermutation<T, RedOp, ProtoLL128>(tid, nthreads, work);
-          break;
-        case DOUBLE_SEND:
-          runBineDoubleSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-          break;
-        case SEND:
-          runBineSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-          break;
-        default:
-          assert(false && "Invalid Bine buffer management");
-          break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineReduceScatter<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };

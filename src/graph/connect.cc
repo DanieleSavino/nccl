@@ -245,244 +245,93 @@ static ncclResult_t connectCollNet(struct ncclComm* comm, struct ncclTopoGraph* 
   return ncclSuccess;
 }
 
-// INFO: [HLC] Added Bine table construction.
-ncclResult_t buildBineTables(struct ncclComm *comm)
-{
+// INFO: [HLC] Bine setup, once per communicator (init.cc, after tuning, before
+// ncclTransportBineConnect and devCommSetup):
+//   1. configuration from the environment (same on every rank),
+//   2. schedule tables: host copy in comm->bineHost, device copy in comm->bineDev,
+//   3. comm->channels[c].bine (device table pointers + configuration), uploaded by devCommSetup.
+// Bine needs nRanks == 2^S, S >= 1; otherwise every channel keeps S = 0 and Bine stays unused.
+
+ncclResult_t ncclBineInit(struct ncclComm* comm) {
   const int nRanks = comm->nRanks;
+  struct ncclBineTables* h = &comm->bineHost;
+  struct ncclBineTables* d = &comm->bineDev;
+  memset(h, 0, sizeof(*h));
+  memset(d, 0, sizeof(*d));
+  h->nRanks = d->nRanks = nRanks;
+  for (int c = 0; c < MAXCHANNELS; ++c) memset(&comm->channels[c].bine, 0, sizeof(struct ncclBine));
 
-  // Bine requires a communicator size that is a power of two.
-  const bool bineSupported = is_pow_2(nRanks); // && nRanks > 1;
-  const int  steps         = bineSupported ? ceil_log_2(nRanks) : 0;
+  // ---- 1. configuration ----
+  ncclBineVariant_t variant = TREE;
+  ncclBineBufferManagement_t bufMgmt = BLOCK_BY_BLOCK;
+  const char* str;
+  if ((str = ncclGetEnv("NCCL_BINE_VARIANT")) != nullptr)
+    NCCLCHECK(ncclBineVariantFromString(str, &variant));
+  if ((str = ncclGetEnv("NCCL_BINE_BUFFER_MANAGEMENT")) != nullptr)
+    NCCLCHECK(ncclBineBufferManagementFromString(str, &bufMgmt));
 
-  // All five shared host buffers must be present for Bine to be usable.
-  const bool haveSharedBineBuffers =
-      comm->sharedBineSend    != nullptr &&
-      comm->sharedBineRecv    != nullptr &&
-      comm->sharedBineDhlvPartner != nullptr &&
-      comm->sharedBinePartner != nullptr &&
-      comm->sharedBineIndex   != nullptr &&
-      comm->sharedBineOrder   != nullptr;
-
-  INFO(NCCL_GRAPH,
-       "Bine: rank=%d cudaDev=%d nRanks=%d nChannels=%d supported=%d steps=%d",
-       comm->rank, comm->cudaDev, nRanks, comm->nChannels, bineSupported, steps);
-
-  // -------------------------------------------------------------------------
-  // Guard: shared host buffers missing — disable Bine on all channels and bail.
-  // -------------------------------------------------------------------------
-  if (steps > 0 && !haveSharedBineBuffers)
-  {
-    INFO(NCCL_GRAPH,
-         "Bine: shared host buffers not allocated "
-         "(send=%p recv=%p partner=%p dhlvPartner=%p index=%p order=%p) — disabling Bine on all channels",
-         comm->sharedBineSend,
-         comm->sharedBineRecv,
-         comm->sharedBinePartner,
-         comm->sharedBineDhlvPartner,
-         comm->sharedBineIndex,
-         comm->sharedBineOrder);
-
-    for (int c = 0; c < comm->nChannels; ++c)
-    {
-      comm->channels[c].bine.nSteps        = 0;
-      comm->channels[c].bine.nDoublingSteps = 0;
-      comm->channels[c].bine.send          = nullptr;
-      comm->channels[c].bine.recv          = nullptr;
-      comm->channels[c].bine.partners      = nullptr;
-      comm->channels[c].bine.dhlvPartners  = nullptr;
-      comm->channels[c].bine.index         = nullptr;
-      comm->channels[c].bine.order         = nullptr;
-    }
+  if (nRanks < 2 || !is_pow_2(nRanks)) {
+    INFO(NCCL_INIT, "Bine: disabled, communicator size %d is not a power of two > 1", nRanks);
     return ncclSuccess;
   }
-
-  // -------------------------------------------------------------------------
-  // Publish step counts and buffer pointers to every channel.
-  // All channels share the same backing allocations; the schedule tables are
-  // indexed by rank and step, so sharing is safe.
-  // -------------------------------------------------------------------------
-  for (int c = 0; c < comm->nChannels; ++c)
-  {
-    comm->channels[c].bine.nSteps         = steps;
-    comm->channels[c].bine.nDoublingSteps = steps;
-
-    if (steps > 0)
-    {
-      // Device-side pointers (read directly by kernels).
-      comm->channels[c].bine.send     = comm->sharedDevBineSend;
-      comm->channels[c].bine.recv     = comm->sharedDevBineRecv;
-      comm->channels[c].bine.partners = comm->sharedDevBinePartner;
-      comm->channels[c].bine.dhlvPartners = comm->sharedDevDhlvBinePartner;
-      comm->channels[c].bine.index    = comm->sharedDevBineIndex;
-      comm->channels[c].bine.order    = comm->sharedDevBineOrder;
-
-      // Host-side mirrors (used for table construction and memcpy below).
-      comm->channels[c].bineSend    = comm->sharedBineSend;
-      comm->channels[c].bineRecv    = comm->sharedBineRecv;
-      comm->channels[c].binePartner = comm->sharedBinePartner;
-      comm->channels[c].dhlvBinePartner = comm->sharedBineDhlvPartner;
-      comm->channels[c].bineIndex   = comm->sharedBineIndex;
-      comm->channels[c].bineOrder   = comm->sharedBineOrder;
-
-      ncclBineBufferManagement_t bineBufMgmt;
-      bineBufMgmt = BLOCK_BY_BLOCK; // default
-
-      const char* str_buffman;
-      str_buffman = ncclGetEnv("NCCL_BINE_BUFFER_MANAGEMENT");
-      if (str_buffman == NULL) {
-        WARN("NCCL_BINE_BUFFER_MANAGEMENT not set, defaulting to BLOCK_BY_BLOCK");
-      }
-      else {
-        ncclBineBufferManagementFromString(str_buffman, &bineBufMgmt);
-      }
-
-      ncclBineVariant_t bineVariant;
-      bineVariant = TREE; // default
-
-      const char* str_variant;
-      str_variant = ncclGetEnv("NCCL_BINE_VARIANT");
-      if (str_variant == NULL) {
-        WARN("NCCL_BINE_VARIANT not set, defaulting to TREE");
-      }
-      else {
-        ncclBineVariantFromString(str_variant, &bineVariant);
-      }
-
-      comm->channels[c].bine.bufferManagement = bineBufMgmt;
-      comm->channels[c].bine.variant = bineVariant;
-
-      // Pipelined AllReduce (NCCL_BINE_VARIANT=PAT + SEND): loop granularity. <= 0 -> default.
-      const char* str_pipeLoops = ncclGetEnv("NCCL_BINE_AR_PIPE_LOOPS_PER_STEP");
-      const char* str_pipeChunk = ncclGetEnv("NCCL_BINE_AR_PIPE_MIN_CHUNK");
-      comm->channels[c].bine.arPipeLoopsPerStep =
-          str_pipeLoops ? atoi(str_pipeLoops) : BINE_AR_PIPE_DEFAULT_LOOPS_PER_STEP;
-      comm->channels[c].bine.arPipeMinChunkBytes =
-          str_pipeChunk ? atoi(str_pipeChunk) : BINE_AR_PIPE_DEFAULT_MIN_CHUNK_BYTES;
-    }
-
-    INFO(NCCL_GRAPH,
-         "Bine: channel %d — "
-         "host(send=%p recv=%p partner=%p dhlvPartner=%p index=%p order=%p) "
-         "dev(send=%p recv=%p partner=%p index=%p order=%p bufferManagement=%s)",
-         c,
-         comm->channels[c].bineSend,
-         comm->channels[c].bineRecv,
-         comm->channels[c].binePartner,
-         comm->channels[c].dhlvBinePartner,
-         comm->channels[c].bineIndex,
-         comm->channels[c].bineOrder,
-         comm->channels[c].devBineSend,
-         comm->channels[c].devBineRecv,
-         comm->channels[c].devBinePartner,
-         comm->channels[c].devBineIndex,
-         comm->channels[c].devBineOrder,
-         ncclBineBufferManagementToString(comm->channels[c].bine.bufferManagement));
-  }
-
-  // -------------------------------------------------------------------------
-  // Guard: Bine not applicable for this communicator — log reason and return.
-  // -------------------------------------------------------------------------
-  if (!bineSupported || steps == 0)
-  {
-    if (!is_pow_2(nRanks))
-      INFO(NCCL_GRAPH, "Bine: disabled — communicator size %d is not a power of two", nRanks);
-    else if (nRanks <= 1)
-      INFO(NCCL_GRAPH, "Bine: disabled — communicator size %d must be greater than one", nRanks);
-    else
-      INFO(NCCL_GRAPH, "Bine: disabled — computed step count is %d", steps);
-
-    return ncclSuccess;
-  }
-
-  // -------------------------------------------------------------------------
-  // Guard: step count exceeds the compiled-in maximum.
-  // -------------------------------------------------------------------------
-  if (steps > NCCL_MAX_BINE_STEPS)
-  {
-    WARN("Bine: %d steps required but NCCL_MAX_BINE_STEPS=%d — aborting table build",
-         steps, NCCL_MAX_BINE_STEPS);
+  const int S = log2i(nRanks);
+  if (S > NCCL_MAX_BINE_STEPS || S > BINE_MAX_STEPS) {
+    WARN("Bine: %d steps exceed the compiled-in maximum %d", S, NCCL_MAX_BINE_STEPS);
     return ncclInternalError;
   }
 
-  // -------------------------------------------------------------------------
-  // Allocate and populate the schedule tables.
-  //
-  // Halving tables (send/recv): indexed as [nRanks][step],
-  //   total size nRanks × steps.
-  // Doubling tables (partner/index/order): indexed as [rank][step],
-  //   total size nRanks × steps (or nRanks for the per-rank maps).
-  // -------------------------------------------------------------------------
-  const size_t halvingTableElems  = (size_t)nRanks * steps;
-  const size_t doublingTableElems = (size_t)nRanks * steps;
-  const size_t doublingBTableElems = (size_t)nRanks * steps;
+  // ---- 2. tables ----
+  const size_t perStep = (size_t)nRanks * S;
+  h->send         = ncclMemoryStackAlloc<int>(&comm->memPermanent, perStep);
+  h->recv         = ncclMemoryStackAlloc<int>(&comm->memPermanent, perStep);
+  h->partners     = ncclMemoryStackAlloc<int>(&comm->memPermanent, perStep);
+  h->dhlvPartners = ncclMemoryStackAlloc<int>(&comm->memPermanent, perStep);
+  h->index        = ncclMemoryStackAlloc<int>(&comm->memPermanent, nRanks);
+  h->order        = ncclMemoryStackAlloc<int>(&comm->memPermanent, nRanks);
+  ncclGetBineTree(nRanks, S, h->send, h->recv);
+  ncclGetBineButterflyDdbl(nRanks, S, h->partners, h->index, h->order);
+  ncclGetBineButterflyDhlv(nRanks, S, h->dhlvPartners);
 
-  std::vector<int> sendTable(halvingTableElems,  -1);
-  std::vector<int> recvTable(halvingTableElems,  -1);
-  std::vector<int> partnerTable(doublingTableElems, -1);
-  std::vector<int> partnerDhlvTable(doublingBTableElems, -1);
-  std::vector<int> indexMap(nRanks, 0);
-  std::vector<int> orderMap(nRanks, 0);
-
-  // Fill the recursive-halving send/recv schedule.
-  ncclGetBineTree(nRanks, steps,
-                      sendTable.data(),
-                      recvTable.data());
-
-  // Fill the recursive-doubling partner/index/order schedule.
-  ncclGetBineButterflyDdbl(nRanks, steps,
-                      partnerTable.data(),
-                      indexMap.data(),
-                      orderMap.data());
-
-  ncclGetBineButterflyDhlv(nRanks, steps,
-                      partnerDhlvTable.data());
-
-  // -------------------------------------------------------------------------
-  // Diagnostic: log the first few entries of each schedule row for this rank.
-  // -------------------------------------------------------------------------
-  auto logScheduleRow = [&](const char *label, const std::vector<int> &table,
-                             size_t offset, int width)
-  {
-    if (width <= 0)
-      return;
-
-    std::ostringstream oss;
-    const int printCount = std::min(width, 8);
-    oss << "Bine: " << label << " rank=" << comm->rank
-        << " (first " << printCount << " of " << width << "):";
-
-    for (int i = 0; i < printCount; ++i)
-      oss << " " << table[offset + i];
-
-    if (width > 8)
-      oss << " ...";
-
-    INFO(NCCL_GRAPH, "%s", oss.str().c_str());
+  struct { int** dev; int* host; size_t n; } tbl[] = {
+    { &d->send, h->send, perStep },         { &d->recv, h->recv, perStep },
+    { &d->partners, h->partners, perStep }, { &d->dhlvPartners, h->dhlvPartners, perStep },
+    { &d->index, h->index, (size_t)nRanks }, { &d->order, h->order, (size_t)nRanks },
   };
+  for (auto& t : tbl) {
+    NCCLCHECK(ncclCudaCalloc(t.dev, t.n, comm->memManager));
+    ncclCommPushCudaFree(comm, *t.dev);
+    NCCLCHECK(ncclCudaMemcpy(*t.dev, t.host, t.n));
+  }
+  h->S = d->S = S;
 
-  const size_t myHalvingOffset  = (size_t)comm->nRanks * steps; // row in the halving table
-  const size_t myDoublingOffset = (size_t)comm->rank * steps;           // row in the doubling table
+  // ---- 3. channels ----
+  for (int c = 0; c < MAXCHANNELS; ++c) {
+    struct ncclBine* b = &comm->channels[c].bine;
+    b->nSteps = b->nDoublingSteps = S;
+    b->send = d->send;
+    b->recv = d->recv;
+    b->partners = d->partners;
+    b->dhlvPartners = d->dhlvPartners;
+    b->index = d->index;
+    b->order = d->order;
+    b->bufferManagement = bufMgmt;
+    b->variant = variant;
+  }
 
-  logScheduleRow("send schedule",    sendTable,    myHalvingOffset,  steps);
-  logScheduleRow("recv schedule",    recvTable,    myHalvingOffset,  steps);
-  logScheduleRow("partner schedule", partnerTable, myDoublingOffset, steps);
-  logScheduleRow("dhlv partner schedule", partnerTable, myDoublingOffset, steps);
-
-  // -------------------------------------------------------------------------
-  // Copy the completed host-side tables into the shared host buffers.
-  // The subsequent ncclTransportBineConnect call will upload them to device.
-  // -------------------------------------------------------------------------
-  memcpy(comm->sharedBineSend,    sendTable.data(),    halvingTableElems  * sizeof(int));
-  memcpy(comm->sharedBineRecv,    recvTable.data(),    halvingTableElems  * sizeof(int));
-  memcpy(comm->sharedBinePartner, partnerTable.data(), doublingTableElems * sizeof(int));
-  memcpy(comm->sharedBineDhlvPartner, partnerDhlvTable.data(), doublingTableElems * sizeof(int));
-  memcpy(comm->sharedBineIndex,   indexMap.data(),     nRanks             * sizeof(int));
-  memcpy(comm->sharedBineOrder,   orderMap.data(),     nRanks             * sizeof(int));
-
-  INFO(NCCL_GRAPH,
-       "Bine: schedule tables written to shared host buffers (rank=%d steps=%d)",
-       comm->rank, steps);
-
+  const int r = comm->rank;
+  INFO(NCCL_INIT, "Bine: nRanks %d steps %d variant %s bufferManagement %s rank %d index %d order %d",
+       nRanks, S, ncclBineVariantToString(variant), ncclBineBufferManagementToString(bufMgmt),
+       r, h->index[r], h->order[r]);
+  if (ncclDebugLevel >= NCCL_LOG_INFO) {
+    std::ostringstream oss;
+    oss << "Bine: rank " << r << " tree send/recv:";
+    for (int s = 0; s < S; ++s) oss << " " << h->send[r * S + s] << "/" << h->recv[r * S + s];
+    oss << " partners:";
+    for (int s = 0; s < S; ++s) oss << " " << h->partners[r * S + s];
+    oss << " dhlv:";
+    for (int s = 0; s < S; ++s) oss << " " << h->dhlvPartners[r * S + s];
+    INFO(NCCL_GRAPH, "%s", oss.str().c_str());
+  }
   return ncclSuccess;
 }
 

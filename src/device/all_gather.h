@@ -1417,127 +1417,67 @@ struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_COLLNET_DIRECT,
   }
 };
 
+// The PAT-scheduler kernels only exist for SIMPLE (ProtoSimple<1,1> inside). The protocol tag
+// keeps them out of the LL / LL128 instantiations; bineKernelFor never selects PAT there.
+template <typename T, typename RedOp, int ProtoId> struct BineAgPatDispatch {
+  __device__ __forceinline__ static void run(int, int, ncclDevWorkColl*) { __trap(); }
+};
+template <typename T, typename RedOp> struct BineAgPatDispatch<T, RedOp, NCCL_PROTO_SIMPLE> {
+  __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work) {
+    switch (ncclShmem.channel.bine.bufferManagement) {
+    case BLOCK_BY_BLOCK: runBineBlockByBlockPat<T, RedOp>(tid, nthreads, work); break;
+    case PERMUTATION:    runBinePermutationPat<T, RedOp>(tid, nthreads, work);  break;
+    case DOUBLE_SEND:    runBineDoubleSendPat<T, RedOp>(tid, nthreads, work);   break;
+    case SEND:           runBineSendPat<T, RedOp>(tid, nthreads, work);         break;
+    default:             __trap();
+    }
+  }
+};
+
+// Dispatch. bineKernelFor (bine_helper.h) is the same function SaveProxyBine and
+// ncclTransportBineConnect use, so kernel, proxy and connections always agree.
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runBineAllGather(int tid, int nthreads, ncclDevWorkColl *work) {
+  const ncclBine *bine = &ncclShmem.channel.bine;
+  switch (bineKernelFor(ncclFuncAllGather, bine->variant, bine->bufferManagement, Proto::Id,
+                        bine->nDoublingSteps)) {
+  case BINE_KERNEL_TREE:
+    runBineTree<T, RedOp, Proto>(tid, nthreads, work);
+    break;
+  case BINE_KERNEL_PAT:
+    BineAgPatDispatch<T, RedOp, Proto::Id>::run(tid, nthreads, work);
+    break;
+  case BINE_KERNEL_BUTTERFLY:
+    switch (bine->bufferManagement) {
+    case BLOCK_BY_BLOCK: runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work); break;
+    case PERMUTATION:    runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);  break;
+    case DOUBLE_SEND:    runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);   break;
+    case SEND:           runBineSend<T, RedOp, Proto>(tid, nthreads, work);         break;
+    default:             __trap();
+    }
+    break;
+  default:
+    __trap();   // SaveProxyBine already failed the launch for unsupported combinations
+  }
+}
+
 template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_BINE,
-                   NCCL_PROTO_SIMPLE> {
-  __device__ __forceinline__ void run(int tid, int nthreads,
-                                      struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    using Proto = ProtoSimple<1,1>;
-
-    if(bineVar == TREE) {
-      runBineTree<T, RedOp, Proto>(tid, nthreads, work);
-    }
-    else if(bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-      case BLOCK_BY_BLOCK:
-        runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work);
-        break;
-      case PERMUTATION:
-        runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);
-        break;
-      case DOUBLE_SEND:
-        runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);
-        break;
-      case SEND:
-        runBineSend<T, RedOp, Proto>(tid, nthreads, work);
-        break;
-      default:
-        assert(false && "Invalid Bine buffer management");
-        break;
-      }
-    }
-    else if(bineVar == PAT) {
-      switch (bufferManagement) {
-      case BLOCK_BY_BLOCK:
-        runBineBlockByBlockPat<T, RedOp>(tid, nthreads, work);
-        break;
-      case PERMUTATION:
-        runBinePermutationPat<T, RedOp>(tid, nthreads, work);
-        break;
-      case DOUBLE_SEND:
-        runBineDoubleSendPat<T, RedOp>(tid, nthreads, work);
-        break;
-      case SEND:
-        runBineSendPat<T, RedOp>(tid, nthreads, work);
-        break;
-      default:
-        assert(false && "Invalid Bine buffer management");
-        break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPLE> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineAllGather<T, RedOp, ProtoSimple<1, 1>>(tid, nthreads, work);   // chunkSteps = 1
   }
 };
 
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL> {
-  __device__ __forceinline__ void run(int tid, int nthreads,
-                                      struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    if(bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-      case BLOCK_BY_BLOCK:
-        runBineBlockByBlock<T, RedOp, ProtoLL>(tid, nthreads, work);
-        break;
-      case PERMUTATION:
-        runBinePermutation<T, RedOp, ProtoLL>(tid, nthreads, work);
-        break;
-      case DOUBLE_SEND:
-        runBineDoubleSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-        break;
-      case SEND:
-        runBineSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-        break;
-      default:
-        assert(false && "Invalid Bine buffer management");
-        break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineAllGather<T, RedOp, ProtoLL>(tid, nthreads, work);
   }
 };
 
 template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_BINE,
-                   NCCL_PROTO_LL128> {
-  __device__ __forceinline__ void run(int tid, int nthreads,
-                                      struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-    const ncclBineVariant_t bineVar = bine->variant;
-
-    if(bineVar == BUTTERFLY) {
-      switch (bufferManagement) {
-      case BLOCK_BY_BLOCK:
-        runBineBlockByBlock<T, RedOp, ProtoLL128>(tid, nthreads, work);
-        break;
-      case PERMUTATION:
-        runBinePermutation<T, RedOp, ProtoLL128>(tid, nthreads, work);
-        break;
-      case DOUBLE_SEND:
-        runBineDoubleSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-        break;
-      case SEND:
-        runBineSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-        break;
-      default:
-        assert(false && "Invalid Bine buffer management");
-        break;
-      }
-    }
-    else {
-      assert(false && "Invalid Bine variant");
-    }
+struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineAllGather<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };

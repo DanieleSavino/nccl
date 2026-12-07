@@ -253,7 +253,7 @@ __device__ __forceinline__ void bineArFused0(Prims& prims, const BineArGeom& g, 
 }
 
 // ---------------------------------------------------------------------------
-// Bulk-synchronous (NCCL_BINE_VARIANT=BUTTERFLY, any protocol): one step at a time, all loops.
+// Bulk-synchronous (NCCL_BINE_VARIANT=BUTTERFLY or PAT, any protocol): one step at a time.
 // ---------------------------------------------------------------------------
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkColl *work) {
@@ -268,8 +268,7 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkCo
   if (channelCount == 0) return;             // the proxy registers nothing either
   if (S == 0) { bineArLocalCopy<T>(tid, nthreads, work, gridOffset, channelCount); return; }
 
-  const BineArGeom g = bineArGeom(channelCount, chunkCount, (int)sizeof(T), nRanks,
-                                  /*minLoops=*/1, /*minChunkElems=*/0);
+  const BineArGeom g = bineArGeom(channelCount, chunkCount, (int)sizeof(T), nRanks);
   const int64_t base = gridOffset, end = gridOffset + channelCount;
   const int x = bineSendIndex(bine->index, rank, S);
 
@@ -333,194 +332,6 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkCo
       });
     bineArWorkBarrier(nthreads);       // step s+1 sends what step s received
   }
-}
-
-// ---------------------------------------------------------------------------
-// Pipelined (NCCL_BINE_VARIANT=PAT + SEND, SIMPLE only)
-// ---------------------------------------------------------------------------
-// The bulk kernel above moves all loops through one step before the next step starts. Here
-// every step owns a thread group and its connection pair, and loops flow through the steps the
-// way chunks flow around a ring: step s of loop i overlaps step s-1 of loop i-1 and so on.
-// The steps talk to different peers over (for Bine) different links: the high, heavy steps are
-// intra-node, the low ones inter-node, so the bulk kernel's sum of per-step times becomes
-// roughly the max of per-link times.
-//
-// Units (one Primitives, one partner, one loop):
-//   RS_s(i)  s = S-1..1   needs RS_{s+1}(i)   (it sends / reduces what step s+1 reduced)
-//   F(i)     fused step 0 needs RS_1(i)
-//   AG_s(j)  s = 1..S-1   needs AG_{s-1}(j)   (A_s must be final)
-// and, inside the same group, AG_s(j) after RS_s(j) (AG_s overwrites what RS_s sent).
-// Give every unit a time
-//   tau(RS_s(i)) = i + S-1-s,  tau(F(i)) = i + S-1,  tau(AG_s(j)) = j + S-1+s.
-// Every dependency above points to tau-1, both partners of a step give the same unit the same
-// tau, and every group runs its units by increasing tau (ties: RS by descending step, F, AG by
-// ascending step). So the order on each connection is the same at both ends, and no wait can
-// be circular: the blocked unit with the smallest (tau, order) has its inputs done and its peer
-// in the same unit. Group s therefore keeps 2s loops of RS ahead of its AG: the depth of the
-// round trip s -> 0 -> s, the same software pipelining the ring gets from its single stream.
-//
-// Groups: G = min(S, BINE_AR_PIPE_MAX_GROUPS, warps). Steps S-G+1..S-1 get one group each,
-// steps 0..S-G share group 0 (lowest traffic). Warps are split proportionally to traffic, at
-// least one each (step s moves 2^s positions per loop and direction).
-// Cross-group ordering: per-step loop counters in warp 0's shared scratch (unused by SIMPLE
-// Primitives, PAT uses it the same way), release/acquire at CTA scope after a group barrier.
-struct BineArPipeFlags {
-  int rs[BINE_MAX_STEPS];   // RS_s loops completed
-  int ag[BINE_MAX_STEPS];   // AG_s loops completed (ag[0]: fused step)
-};
-
-__device__ __forceinline__ void bineArPipeWarps(int S, int G, int W, int* warps) {
-  const int lo = S - G;
-  int64_t w[BINE_AR_PIPE_MAX_GROUPS], frac[BINE_AR_PIPE_MAX_GROUPS], tot = 0;
-  for (int g = 0; g < G; ++g) {
-    w[g] = (g == 0) ? ((int64_t(1) << (lo + 1)) - 1) : (int64_t(1) << (g + lo));
-    tot += w[g];
-  }
-  const int64_t rem = W - G;
-  int used = 0;
-  for (int g = 0; g < G; ++g) {
-    const int64_t e = rem * w[g];
-    warps[g] = 1 + (int)(e / tot);
-    frac[g] = e % tot;
-    used += warps[g];
-  }
-  while (used < W) {   // largest remainder; at most G-1 rounds, ties go to the heavier group
-    int best = G - 1;
-    for (int g = G - 1; g >= 0; --g) if (frac[g] > frac[best]) best = g;
-    warps[best]++; frac[best] = -1; used++;
-  }
-}
-
-// Same named barrier and thread count as the group's Primitives::barrier().
-__device__ __forceinline__ void bineArGroupBarrier(int grp, int nthr) {
-  if (nthr == WARP_SIZE) __syncwarp();
-  else barrier_sync(15 - grp, nthr);
-}
-
-template <typename T, typename RedOp>
-__device__ __forceinline__ void runBineSendPipelined(int tid, int nthreads, ncclDevWorkColl *work) {
-  using Proto = ProtoSimple<1, 1>;
-  ncclBine *bine = &ncclShmem.channel.bine;
-  const int S      = bine->nDoublingSteps;
-  const int nRanks = ncclShmem.comm.nRanks;
-  const int rank   = ncclShmem.comm.rank;
-
-  ssize_t gridOffset, channelCount, chunkCount;
-  ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr,
-                  &gridOffset, &channelCount, &chunkCount);
-  if (channelCount == 0) return;
-  if (S == 0) { bineArLocalCopy<T>(tid, nthreads, work, gridOffset, channelCount); return; }
-
-  // Must match SaveProxyBineArButterfly.
-  const BineArGeom g = bineArGeom(channelCount, chunkCount, (int)sizeof(T), nRanks,
-                                  bineArPipeMinLoops(bine->arPipeLoopsPerStep, S),
-                                  bineArPipeMinChunkElems(bine->arPipeMinChunkBytes, (int)sizeof(T)));
-  const int64_t base = gridOffset, end = gridOffset + channelCount;
-  const int x = bineSendIndex(bine->index, rank, S);
-
-  // ---- thread groups ----
-  const int W = nthreads / WARP_SIZE;
-  int G = S < BINE_AR_PIPE_MAX_GROUPS ? S : BINE_AR_PIPE_MAX_GROUPS;
-  if (G > W) G = W;
-  const int lo = S - G;
-  int warps[BINE_AR_PIPE_MAX_GROUPS];
-  bineArPipeWarps(S, G, W, warps);
-  int gi = 0, gBeg = 0;
-  while (tid >= gBeg + warps[gi] * WARP_SIZE) { gBeg += warps[gi] * WARP_SIZE; ++gi; }
-  const int gTid = tid - gBeg;
-  const int gN   = warps[gi] * WARP_SIZE;
-  const int grp  = gi * Proto::MaxGroupWidth;
-  const int sLo  = (gi == 0) ? 0 : gi + lo;   // steps [sLo, sHi] belong to this group
-  const int sHi  = gi + lo;
-
-  BineArPipeFlags* fl = (BineArPipeFlags*)ncclScratchForWarp(0);
-  for (int i = tid; i < BINE_MAX_STEPS; i += nthreads) { fl->rs[i] = 0; fl->ag[i] = 0; }
-  bineArWorkBarrier(nthreads);
-
-  auto waitFor = [&](int* f, int v) {
-    if (gTid == 0) {
-      cuda::atomic_ref<int, cuda::thread_scope_block> a(*f);
-      int abortCache = 0, spins = 0;
-      while (a.load(cuda::memory_order_acquire) < v)
-        if (checkAbort(abortCache, 1, spins)) break;
-    }
-    bineArGroupBarrier(grp, gN);
-  };
-  auto publish = [&](int* f, int v) {
-    bineArGroupBarrier(grp, gN);   // every thread of the group is done with this unit's data
-    if (gTid == 0) {
-      cuda::atomic_ref<int, cuda::thread_scope_block> a(*f);
-      a.store(v, cuda::memory_order_release);
-    }
-  };
-
-  // Send and recv ranges of a unit have the same span, hence the same piece count: interleave
-  // them piece by piece on one FanSymmetric<1> Primitives (both ends do the same).
-  auto rsUnit = [&](int s, int i) {
-    const int span = 1 << s, mine = (x >> s) << s, other = mine ^ span;
-    const bool first = (s == S - 1);
-    if (!first) waitFor(&fl->rs[s + 1], i + 1);
-    {
-      int peers[1] = {bineSendPartner(bine->partners, rank, s, S)};
-      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
-          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
-      const int np = bineArPieces(g, span);
-      for (int k = 0; k < np; ++k) {
-        int64_t oS, oR;
-        const int nS = bineArPiece(g, base, end, nRanks, i, other, span, k, &oS);
-        const int nR = bineArPiece(g, base, end, nRanks, i, mine,  span, k, &oR);
-        if (first) { prims.send(oS, nS);           prims.recvReduceCopy(oR, oR, nR); }
-        else       { prims.sendFromOutput(oS, nS); prims.recvReduceCopyFromOutput(oR, oR, nR); }
-      }
-    }
-    publish(&fl->rs[s], i + 1);
-  };
-  auto fusedUnit = [&](int i) {
-    if (S > 1) waitFor(&fl->rs[1], i + 1);
-    {
-      int peers[1] = {bineSendPartner(bine->partners, rank, 0, S)};
-      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
-          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
-      bineArFused0(prims, g, base, end, nRanks, i, x, /*first=*/S == 1);
-    }
-    publish(&fl->ag[0], i + 1);
-  };
-  auto agUnit = [&](int s, int j) {
-    const int span = 1 << s, mine = (x >> s) << s, other = mine ^ span;
-    waitFor(&fl->ag[s - 1], j + 1);
-    {
-      int peers[1] = {bineSendPartner(bine->partners, rank, s, S)};
-      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
-          gTid, gN, peers, peers, work->sendbuff, work->recvbuff, work->redOpArg, grp, 0, 0, work);
-      const int np = bineArPieces(g, span);
-      for (int k = 0; k < np; ++k) {
-        int64_t oS, oR;
-        const int nS = bineArPiece(g, base, end, nRanks, j, mine,  span, k, &oS);
-        const int nR = bineArPiece(g, base, end, nRanks, j, other, span, k, &oR);
-        prims.sendFromOutput(oS, nS);
-        prims.recv(oR, nR);
-      }
-    }
-    publish(&fl->ag[s], j + 1);
-  };
-
-  const int nTau = g.nLoops + 2 * S - 2;
-  for (int tau = 0; tau < nTau; ++tau) {
-    for (int s = sHi; s >= sLo && s >= 1; --s) {            // RS, descending step
-      const int i = tau - (S - 1 - s);
-      if (i >= 0 && i < g.nLoops) rsUnit(s, i);
-    }
-    if (sLo == 0) {                                         // fused step 0
-      const int i = tau - (S - 1);
-      if (i >= 0 && i < g.nLoops) fusedUnit(i);
-    }
-    for (int s = (sLo > 1 ? sLo : 1); s <= sHi; ++s) {      // AG, ascending step
-      const int j = tau - (S - 1 + s);
-      if (j >= 0 && j < g.nLoops) agUnit(s, j);
-    }
-  }
-  // Nobody may reuse the flags (next work in the batch) while a slower group still reads them.
-  bineArWorkBarrier(nthreads);
 }
 
   template<typename T, typename RedOp, typename Proto>
@@ -1221,63 +1032,39 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 };
 
 
-// Dispatch. Must match SaveProxyBine and ncclTransportBineConnect:
-//   TREE                      -> multiroot tree (any buffer management)
-//   PAT + SEND (SIMPLE)       -> pipelined butterfly
-//   other variant + SEND      -> bulk-synchronous butterfly (PAT falls back here for LL/LL128)
+// Dispatch. bineKernelFor (bine_helper.h) is the same function SaveProxyBine and
+// ncclTransportBineConnect use, so kernel, proxy and connections always agree.
+//   TREE                 -> multiroot tree (any buffer management)
+//   other variant + SEND -> bulk-synchronous butterfly
+
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runBineAllReduce(int tid, int nthreads, ncclDevWorkColl *work) {
+  const ncclBine *bine = &ncclShmem.channel.bine;
+  switch (bineKernelFor(ncclFuncAllReduce, bine->variant, bine->bufferManagement, Proto::Id,
+                        bine->nDoublingSteps)) {
+  case BINE_KERNEL_TREE:      runBineTree<T, RedOp, Proto>(tid, nthreads, work); break;
+  case BINE_KERNEL_BUTTERFLY: runBineSend<T, RedOp, Proto>(tid, nthreads, work); break;
+  default:                    __trap();   // SaveProxyBine already failed the launch
+  }
+}
+
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineVariant_t bineVar = bine->variant;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-
-    // Same chunkSteps=1 hack as the RS/AG specializations.
-    using Proto = ProtoSimple<1, 1>;
-
-    if (bineVar == TREE)
-      runBineTree<T, RedOp, Proto>(tid, nthreads, work);
-    else if (bufferManagement == SEND) {
-      if (bineArPipelined(bineVar, /*simpleProto=*/true))
-        runBineSendPipelined<T, RedOp>(tid, nthreads, work);
-      else
-        runBineSend<T, RedOp, Proto>(tid, nthreads, work);
-    } else {
-      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
-    }
+    runBineAllReduce<T, RedOp, ProtoSimple<1, 1>>(tid, nthreads, work);   // chunkSteps = 1
   }
 };
 
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineVariant_t bineVar = bine->variant;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-
-    if (bineVar == TREE)
-      runBineTree<T, RedOp, ProtoLL>(tid, nthreads, work);
-    else if (bufferManagement == SEND)
-      runBineSend<T, RedOp, ProtoLL>(tid, nthreads, work);
-    else {
-      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
-    }
+    runBineAllReduce<T, RedOp, ProtoLL>(tid, nthreads, work);
   }
 };
 
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
-    ncclBine *bine = &ncclShmem.channel.bine;
-    const ncclBineVariant_t bineVar = bine->variant;
-    const ncclBineBufferManagement_t bufferManagement = bine->bufferManagement;
-
-    if (bineVar == TREE)
-      runBineTree<T, RedOp, ProtoLL128>(tid, nthreads, work);
-    else if (bufferManagement == SEND)
-      runBineSend<T, RedOp, ProtoLL128>(tid, nthreads, work);
-    else {
-      assert(false && "Bine AllReduce requires NCCL_BINE_VARIANT=TREE or NCCL_BINE_BUFFER_MANAGEMENT=SEND");
-    }
+    runBineAllReduce<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };

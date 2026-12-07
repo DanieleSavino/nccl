@@ -39,7 +39,7 @@ ncclResult_t ncclCheckMultiRank(struct ncclComm* comm);
 ncclResult_t ncclTopoComputeCommCPU(struct ncclComm* comm);
 
 // INFO: [HLC] Added bine table builder.
-ncclResult_t buildBineTables(struct ncclComm *comm);
+ncclResult_t ncclBineInit(struct ncclComm* comm);   // graph/connect.cc
 
 // Query topology
 ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoGraph* graph, int channelId, int peerRank, int64_t* id, int* dev, int* proxyRank);
