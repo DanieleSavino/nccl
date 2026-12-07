@@ -1,4 +1,5 @@
-// Host-side model of the Bine AllReduce SEND butterfly (runBineSend) and its proxy counts.
+// Host-side model of the Bine AllReduce butterflies and their proxy counts:
+//   bulk (SEND, runBineSend) and recursive doubling (BLOCK_BY_BLOCK, runBineRecDoubling).
 // Uses the real Bine tables (src/graph/bine.cc) and the real geometry (bine_helper.h).
 // Checks: correct results (preOp exactly once, postOp exactly once), matching op sizes on both
 // ends of every connection, no deadlock with 8-slot FIFOs under random scheduling, and
@@ -80,6 +81,24 @@ static RankPlan planBulk(Sim& sim, int r, const BineArGeom& g) {
   return P;
 }
 
+// runBineRecDoubling: step j = paper step j = kernel step S-1-j, whole range per step.
+static RankPlan planRD(Sim& sim, int r, int64_t chunk) {
+  RankPlan P; const int S = sim.S;
+  for (int j = 0; j < S; ++j) {
+    const int peer = sim.px(r, S - 1 - j);
+    const bool first = j == 0, last = j == S - 1;
+    Prog p;
+    for (int64_t e = 0; e < sim.end - sim.base; e += chunk) {
+      const int64_t off = sim.base + e;
+      const int n = (int)std::min<int64_t>(chunk, sim.end - off);
+      p.push_back({first ? SEND_IN : SEND_OUT, peer, off, off, n, false});
+      p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});
+    }
+    P.phases.push_back({p});
+  }
+  return P;
+}
+
 static u64 post(u64 v) { return v * POSTM + POSTA; }
 
 // Try to execute op; returns false if blocked.
@@ -149,7 +168,7 @@ static bool run(Sim& sim, std::vector<RankPlan>& plans, unsigned seed) {
   }
 }
 
-static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed) {
+static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed, bool rd = false) {
   Sim sim; sim.S = S; sim.R = 1 << S; sim.N = N; sim.base = base; sim.end = base + N; sim.eltSize = eltSize;
   sim.partners.resize(sim.R * S); sim.index.resize(sim.R); sim.order.resize(sim.R);
   ncclGetBineButterflyDdbl(sim.R, S, sim.partners.data(), sim.index.data(), sim.order.data());
@@ -162,9 +181,9 @@ static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsi
   const BineArGeom g = bineArGeom(N, chunk, eltSize, sim.R);
   if ((int64_t)g.nLoops * sim.R * g.C < N || g.C > g.Cmax || g.C < 1) { printf("bad geom\n"); return 1; }
   std::vector<RankPlan> plans;
-  for (int r = 0; r < sim.R; ++r) plans.push_back(planBulk(sim, r, g));
+  for (int r = 0; r < sim.R; ++r) plans.push_back(rd ? planRD(sim, r, chunk) : planBulk(sim, r, g));
   if (sim.bad) return 1;
-  if (!run(sim, plans, seed)) { printf("DEADLOCK S=%d N=%lld\n", S, (long long)N); return 1; }
+  if (!run(sim, plans, seed)) { printf("DEADLOCK S=%d N=%lld rd=%d\n", S, (long long)N, rd); return 1; }
   if (sim.bad) return 1;
   for (auto& q : sim.fifo) if (!q.second.empty()) { printf("leftover msgs\n"); return 1; }
   // results
@@ -172,7 +191,7 @@ static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsi
     u64 sum = 0; for (int r = 0; r < sim.R; ++r) sum += sim.in[r][e] * PRE;
     u64 want = post(sum);
     for (int r = 0; r < sim.R; ++r) if (sim.out[r][e] != want) {
-      printf("WRONG S=%d N=%lld r=%d e=%lld\n", S, (long long)N, r, (long long)e); return 1; }
+      printf("WRONG S=%d N=%lld rd=%d r=%d e=%lld\n", S, (long long)N, rd, r, (long long)e); return 1; }
   }
   for (int r = 0; r < sim.R; ++r) {                    // nothing written outside the slice
     for (int64_t e = 0; e < base; ++e) if (sim.out[r][e] != 0xdeadbeefULL) { printf("write below slice\n"); return 1; }
@@ -181,10 +200,11 @@ static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsi
   // proxy counts (SaveProxyBineArButterfly)
   std::map<std::pair<int,int>, long> pSend, pRecv;
   for (int r = 0; r < sim.R; ++r) for (int s = 0; s < S; ++s) {
-    long n = 2L * g.nLoops * bineArPieces(g, 1 << s);
+    long n = rd ? (long)((N + chunk - 1) / chunk)                 // SaveProxyBineArRecDoubling
+                : 2L * g.nLoops * bineArPieces(g, 1 << s);        // SaveProxyBineArButterfly
     pSend[{r, sim.px(r, s)}] += n; pRecv[{sim.px(r, s), r}] += n;
   }
-  if (pSend != sim.nSend || pRecv != sim.nRecv) { printf("PROXY COUNT MISMATCH S=%d N=%lld\n", S, (long long)N); return 1; }
+  if (pSend != sim.nSend || pRecv != sim.nRecv) { printf("PROXY COUNT MISMATCH S=%d N=%lld rd=%d\n", S, (long long)N, rd); return 1; }
   return 0;
 }
 
@@ -193,14 +213,15 @@ int main() {
   const int64_t Ns[] = {1, 3, 17, 100, 1000, 4096, 12345, 65536 + 7};
   const int64_t chunks[] = {16, 128, 1024};
   for (int S = 1; S <= 6; ++S)
-    for (int64_t N : Ns) for (int64_t ch : chunks) for (int elt : {4, 2}) {
+    for (int64_t N : Ns) for (int64_t ch : chunks) for (int elt : {4, 2}) for (int rd = 0; rd < 2; ++rd) {
       if ((long long)N * (1 << S) > 3000000) continue;
-      fails += test(S, N, /*base=*/(N % 3) * 16, ch, elt, 1234 + runs);
+      fails += test(S, N, /*base=*/(N % 3) * 16, ch, elt, 1234 + runs, rd);
       ++runs;
     }
   for (int64_t N : {1000LL, 20000LL}) {
     fails += test(8, N, 32, 64, 4, 99 + runs); ++runs;
     fails += test(7, N, 0, 128, 4, 7 + runs); ++runs;
+    fails += test(8, N, 32, 64, 4, 11 + runs, true); ++runs;
   }
   printf("%d runs, %d failures\n", runs, fails);
   return fails != 0;

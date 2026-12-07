@@ -334,6 +334,53 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkCo
   }
 }
 
+// ---------------------------------------------------------------------------
+// Small vectors (NCCL_BINE_VARIANT=BUTTERFLY, NCCL_BINE_BUFFER_MANAGEMENT=BLOCK_BY_BLOCK)
+// ---------------------------------------------------------------------------
+// Recursive doubling over the Bine butterfly (paper Sec. 4.4): S steps, in step j the rank swaps
+// its whole partial vector with the step-j partner (paper step j, |distance| 1, 1, 3, 5, 11, ...)
+// and adds it. log2(p) steps instead of 2*log2(p), every message is contiguous, no
+// redistribution; each rank sends S * n instead of 2 * n * (p-1)/p, so it is for small vectors.
+// Per chunk: send my partial, then recvReduceCopy the partner's into recvbuff. The send copies
+// the data into the connection buffer before returning (Direct=0), so overwriting it right
+// after is safe. Step 0 reads sendbuff (Input: preOp once per contribution), later steps read
+// recvbuff (*FromOutput: no preOp); postOp only in the last step. Proxy:
+// SaveProxyBineArRecDoubling (ceil(channelCount / chunkCount) ops per partner and direction).
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runBineRecDoubling(int tid, int nthreads, ncclDevWorkColl *work) {
+  ncclBine *bine = &ncclShmem.channel.bine;
+  const int S    = bine->nDoublingSteps;     // nRanks == 1 << S
+  const int rank = ncclShmem.comm.rank;
+
+  ssize_t gridOffset, channelCount, chunkCount;
+  ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr,
+                  &gridOffset, &channelCount, &chunkCount);
+  if (channelCount == 0) return;             // the proxy registers nothing either
+  if (S == 0) { bineArLocalCopy<T>(tid, nthreads, work, gridOffset, channelCount); return; }
+
+  for (int j = 0; j < S; ++j) {
+    int peer = bineSendPartner(bine->partners, rank, S - 1 - j, S);   // paper step j
+    const bool first = (j == 0), last = (j == S - 1);
+    {
+      Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
+          tid, nthreads, &peer, &peer, work->sendbuff, work->recvbuff, work->redOpArg,
+          0, 0, 0, work);
+      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+        const ssize_t off = gridOffset + e;
+        const int n = (int)min(chunkCount, channelCount - e);
+        if (first) {
+          prims.send(off, n);
+          prims.recvReduceCopy(off, off, n, /*postOp=*/last);
+        } else {
+          prims.sendFromOutput(off, n);
+          prims.recvReduceCopyFromOutput(off, off, n, /*postOp=*/last);
+        }
+      }
+    }
+    bineArWorkBarrier(nthreads);             // step j+1 sends what step j wrote
+  }
+}
+
   template<typename T, typename RedOp, typename Proto>
   __device__ __forceinline__ void runTreeUpDown(int tid, int nthreads, struct ncclDevWorkColl* work) {
     ncclTree *tree = &ncclShmem.channel.tree;
@@ -1034,8 +1081,9 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 
 // Dispatch. bineKernelFor (bine_helper.h) is the same function SaveProxyBine and
 // ncclTransportBineConnect use, so kernel, proxy and connections always agree.
-//   TREE                 -> multiroot tree (any buffer management)
-//   other variant + SEND -> bulk-synchronous butterfly
+//   TREE                           -> multiroot tree (any buffer management)
+//   other variant + SEND           -> bulk-synchronous butterfly (reduce-scatter + allgather)
+//   other variant + BLOCK_BY_BLOCK -> recursive doubling (small vectors)
 
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineAllReduce(int tid, int nthreads, ncclDevWorkColl *work) {
@@ -1044,6 +1092,7 @@ __device__ __forceinline__ void runBineAllReduce(int tid, int nthreads, ncclDevW
                         bine->nDoublingSteps)) {
   case BINE_KERNEL_TREE:      runBineTree<T, RedOp, Proto>(tid, nthreads, work); break;
   case BINE_KERNEL_BUTTERFLY: runBineSend<T, RedOp, Proto>(tid, nthreads, work); break;
+  case BINE_KERNEL_AR_RD:     runBineRecDoubling<T, RedOp, Proto>(tid, nthreads, work); break;
   default:                    __trap();   // SaveProxyBine already failed the launch
   }
 }

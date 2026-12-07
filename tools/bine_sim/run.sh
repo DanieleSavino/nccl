@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and run the host-side Bine simulator (no GPU, no allocation needed).
-#   sim_ar : AllReduce SEND butterfly (device/all_reduce.h: runBineSend) + proxy counts
+#   sim_ar : AllReduce butterflies (device/all_reduce.h: runBineSend, runBineRecDoubling) + proxy counts
 #   tools/bine_sim/run.sh            build + run (expect "0 failures")
 #   tools/bine_sim/run.sh --mutate   also check that seeded bugs are caught
 # Needs build/include (nccl.h etc.), i.e. at least one prior `make` configure/build.
@@ -33,6 +33,10 @@ mut() {
 }
 mut "preOp twice (Input src in later RS)" 's/first ? RRC_IN : RRC_OUT/RRC_IN/g'
 mut "postOp missing in fused"             's/p.push_back({first ? RRCS_IN : RRCS_OUT, peer, oX, oX, nX, true/p.push_back({first ? RRCS_IN : RRCS_OUT, peer, oX, oX, nX, false/'
-mut "proxy undercounts"                   's/long n = 2L \* g.nLoops/long n = 2L * (g.nLoops > 1 ? g.nLoops - 1 : 1)/'
+mut "proxy undercounts"                   's/: 2L \* g.nLoops \* bineArPieces/: 2L * (g.nLoops > 1 ? g.nLoops - 1 : 1) * bineArPieces/'
 mut "AG step sends the wrong half"        's/addRange(snd, SEND_OUT, sim.px(r, s), g, sim, l, mine, span);/addRange(snd, SEND_OUT, sim.px(r, s), g, sim, l, other, span);/'
+mut "RD: preOp again in later steps"      's/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/p.push_back({RRC_IN, peer, off, off, n, last});/'
+mut "RD: postOp in every step"            's/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, true});/'
+mut "RD: proxy undercounts"               's/long n = rd ? (long)((N + chunk - 1) \/ chunk)/long n = rd ? (long)(N \/ chunk)/'
+mut "RD: overwrite before send"           's/      p.push_back({first ? SEND_IN : SEND_OUT, peer, off, off, n, false});/      p.push_back({first ? RRC_IN : RRC_OUT, peer, off, off, n, last});/'
 rm -f "$HERE/mut.cc" "$HERE/mut"

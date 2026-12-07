@@ -989,6 +989,21 @@ static ncclResult_t SaveProxyBineArButterfly(struct ncclComm* comm, struct ncclC
   return ncclSuccess;
 }
 
+// AllReduce recursive doubling, BLOCK_BY_BLOCK (device/all_reduce.h: runBineRecDoubling).
+// Step j: the whole channel range, chunk by chunk, to and from partner j.
+static ncclResult_t SaveProxyBineArRecDoubling(struct ncclComm* comm, struct ncclChannel* channel,
+                                               struct ncclProxyOp* op, bool* justInquire,
+                                               int chunkSteps) {
+  const struct ncclBineTables& t = comm->bineHost;
+  const long n = bineChunks(op);
+  for (int s = 0; s < t.S; ++s) {
+    const int partner = bineSendPartner(t.partners, comm->rank, s, t.S);
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, true,  n, chunkSteps));
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, partner, false, n, chunkSteps));
+  }
+  return ncclSuccess;
+}
+
 // PAT-scheduled AllGather (device/all_gather.h: runBine*Pat, include/bine_ag.h). The ops are
 // counted by running the same scheduler the kernel runs; dimension d talks to dimPeer(d).
 template <typename Algo, typename DimPeer>
@@ -1070,6 +1085,7 @@ static ncclResult_t SaveProxyBine(struct ncclComm* comm, struct ncclChannel* cha
   case BINE_KERNEL_ROOTED: ret = SaveProxyBineRooted(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_TREE:   ret = SaveProxyBineTree(comm, channel, op, justInquire, chunkSteps);   break;
   case BINE_KERNEL_PAT:    ret = SaveProxyBineAgPat(comm, channel, op, justInquire);              break;
+  case BINE_KERNEL_AR_RD:  ret = SaveProxyBineArRecDoubling(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_BUTTERFLY:
     if (coll == ncclFuncAllReduce)
       ret = SaveProxyBineArButterfly(comm, channel, op, justInquire, chunkSteps);

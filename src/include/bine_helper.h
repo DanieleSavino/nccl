@@ -45,7 +45,9 @@ static inline ncclResult_t ncclBineBufferManagementFromString(const char* str, n
 }
 
 // TREE      : one fixed-root tree per channel (AR/AG/RS)
-// BUTTERFLY : bulk-synchronous butterfly, one step at a time
+// BUTTERFLY : bulk-synchronous butterfly, one step at a time. AllReduce: SEND = reduce-scatter +
+//             allgather (large vectors), BLOCK_BY_BLOCK = recursive doubling, the whole vector at
+//             every step (small vectors, paper Sec. 4.4).
 // PAT       : AG: butterfly driven by the PAT scheduler thread (SIMPLE). Elsewhere: BUTTERFLY.
 typedef enum {
   TREE,
@@ -123,6 +125,7 @@ typedef enum {
   BINE_KERNEL_TREE,       // AR/AG/RS: one fixed-root tree per channel (ncclBineArRoot)
   BINE_KERNEL_BUTTERFLY,  // bulk-synchronous butterfly; buffer management picks the kernel
   BINE_KERNEL_PAT,        // AG: PAT-scheduler butterfly (SIMPLE); buffer management picks the algo
+  BINE_KERNEL_AR_RD,      // AR: recursive doubling, whole vector per step (BLOCK_BY_BLOCK)
 } ncclBineKernel_t;
 
 static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
@@ -131,6 +134,7 @@ static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
     case BINE_KERNEL_TREE:      return "TREE";
     case BINE_KERNEL_BUTTERFLY: return "BUTTERFLY";
     case BINE_KERNEL_PAT:       return "PAT";
+    case BINE_KERNEL_AR_RD:     return "RECURSIVE_DOUBLING";
     default:                    return "NONE";
   }
 }
@@ -146,8 +150,9 @@ BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
     return BINE_KERNEL_ROOTED;
   case ncclFuncAllReduce:
     if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
-    if (bm != SEND) return BINE_KERNEL_NONE;
-    return BINE_KERNEL_BUTTERFLY;
+    if (bm == SEND) return BINE_KERNEL_BUTTERFLY;
+    if (bm == BLOCK_BY_BLOCK) return BINE_KERNEL_AR_RD;
+    return BINE_KERNEL_NONE;
   case ncclFuncAllGather:
   case ncclFuncReduceScatter:
     if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;

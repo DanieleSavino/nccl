@@ -48,6 +48,9 @@ static inline void bineKernelPeers(const ncclBineTables& t, int rank, int channe
     addPartners(bm == DOUBLE_SEND);
     if (bm == SEND && agOrRs) addRedistribution();
     break;
+  case BINE_KERNEL_AR_RD:
+    addPartners(false);
+    break;
   default:
     break;
   }
