@@ -85,24 +85,90 @@ namespace {
   }
 
 
+// Pipelined Bine tree AllReduce core, shared with the hierarchical kernel: allreduce of
+// [base, base+len) over a tree given by my children (global ranks, -1 padded) and parent (-1 =
+// root). Chunk by chunk, the reduce goes up while the broadcast comes down: the root fuses both
+// (recvReduceCopySend, the only place postOp is applied), every other rank splits its threads
+// between the reduce (children -> parent) and the broadcast (parent -> children).
+// fromOutput: my contribution is already in recvbuff (no preOp, nothing read from sendbuff).
+// The up path never writes recvbuff, so a chunk is read there (fromOutput) before the down path
+// overwrites it with the final value, which can only arrive after my partial went up.
+// Proxy: one op per chunk on every tree connection, both directions (SaveProxyBineTree,
+// SaveProxyBineArHier).
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void bineArTree(int tid, int nthreads, ncclDevWorkColl* work,
+                                           int* children, int nChildren, int parent,
+                                           int64_t base, int64_t len, ssize_t chunkCount,
+                                           bool fromOutput) {
+  auto forChunks = [&](auto fn) {
+    for (int64_t e = 0; e < len; e += chunkCount)
+      fn((intptr_t)(base + e), (int)min((int64_t)chunkCount, len - e));
+  };
+
+  // ---------------- root: fused reduce + broadcast ----------------
+  if (parent < 0) {
+    Primitives<T, RedOp, FanSymmetric<BINE_AR_MAX_FAN>, /*Direct=*/1, Proto, 0>
+        prims(tid, nthreads, children, children, work->sendbuff, work->recvbuff,
+              work->redOpArg, 0, 0, 0, work);
+    forChunks([&](intptr_t off, int n) {
+      if (fromOutput) prims.recvReduceCopySendFromOutput(off, off, n, /*postOp=*/true);
+      else            prims.recvReduceCopySend(off, off, n, /*postOp=*/true);
+    });
+    return;
+  }
+
+  // ---------------- non-root: split threads ----------------
+  int nthreadsSplit;
+  if (Proto::Id == NCCL_PROTO_SIMPLE) {
+    nthreadsSplit = nthreads / 2;
+    if (nthreadsSplit >= 256) nthreadsSplit += 64;
+  } else {  // LL / LL128: receiving from several sources costs more than sending
+    nthreadsSplit = (nthreads * 7 / (10 * WARP_SIZE)) * WARP_SIZE;
+  }
+
+  if (tid < nthreadsSplit) {
+    // Reduce up: recv from all children (+ own contribution), send to parent.
+    Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 1>, /*Direct=*/1, Proto, 0>
+        prims(tid, nthreadsSplit, children, &parent, work->sendbuff, work->recvbuff,
+              work->redOpArg, 0 * Proto::MaxGroupWidth, 0, 0, work);
+    forChunks([&](intptr_t off, int n) {
+      if (nChildren == 0) {
+        if (fromOutput) prims.sendFromOutput(off, n); else prims.send(off, n);
+      } else {
+        if (fromOutput) prims.recvReduceSendFromOutput(off, n); else prims.recvReduceSend(off, n);
+      }
+    });
+  } else {
+    // Broadcast down: recv from parent, write to output, forward to children.
+    Primitives<T, RedOp, FanAsymmetric<1, BINE_AR_MAX_FAN>, /*Direct=*/1, Proto, 0>
+        prims(tid - nthreadsSplit, nthreads - nthreadsSplit, &parent, children,
+              work->sendbuff, work->recvbuff, work->redOpArg,
+              1 * Proto::MaxGroupWidth, 0, 0, work);
+    forChunks([&](intptr_t off, int n) {
+      if (nChildren == 0) prims.recv(off, n); else prims.recvCopySend(off, n);
+    });
+  }
+}
+
+// Flat Bine tree over all ranks, one root per channel (ncclBineArRoot).
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineTree(int tid, int nthreads, ncclDevWorkColl* work) {
   ncclBine* bine = &ncclShmem.channel.bine;
   const int nSteps = bine->nSteps;
   const int nRanks = ncclShmem.comm.nRanks;
   const int rank   = ncclShmem.comm.rank;
- 
+
   ssize_t gridOffset, channelCount, chunkCount;
   ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr,
                   &gridOffset, &channelCount, &chunkCount);
   if (channelCount == 0) return;   // proxy registers nothing for empty channels
- 
+
   const int root = ncclBineArRoot(ncclShmem.channelId, nRanks);
   int children[BINE_AR_MAX_FAN];
   int nChildren, parent;
   ncclBineArTreeNeighbors(bine->send, bine->recv, nRanks, nSteps, root, rank,
                           children, &nChildren, &parent);
- 
+
   // Degenerate: single rank.
   if (nChildren == 0 && parent < 0) {
     const T* in = (const T*)work->sendbuff;
@@ -112,63 +178,8 @@ __device__ __forceinline__ void runBineTree(int tid, int nthreads, ncclDevWorkCo
         out[gridOffset + e] = in[gridOffset + e];
     return;
   }
- 
-  // ---------------- root: fused reduce + broadcast ----------------
-  if (parent < 0) {
-    Primitives<T, RedOp, FanSymmetric<BINE_AR_MAX_FAN>, /*Direct=*/1, Proto, 0>
-        prims(tid, nthreads, children, children, work->sendbuff, work->recvbuff,
-              work->redOpArg, 0, 0, 0, work);
-    for (ssize_t e = 0; e < channelCount; e += chunkCount) {
-      const ssize_t off = gridOffset + e;
-      const int nelem = (int)min(chunkCount, channelCount - e);
-      prims.recvReduceCopySend(off, off, nelem, /*postOp=*/true);
-    }
-    return;
-  }
- 
-  // ---------------- non-root: split threads ----------------
-  int nthreadsSplit;
-  if (Proto::Id == NCCL_PROTO_SIMPLE) {
-    nthreadsSplit = nthreads / 2;
-    if (nthreadsSplit >= 256) nthreadsSplit += 64;
-  } else {  // LL / LL128: receiving from several sources costs more than sending
-    nthreadsSplit = (nthreads * 7 / (10 * WARP_SIZE)) * WARP_SIZE;
-  }
- 
-  if (tid < nthreadsSplit) {
-    // Reduce up: recv from all children (+ own input), send to parent.
-    Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 1>, /*Direct=*/1, Proto, 0>
-        prims(tid, nthreadsSplit, children, &parent, work->sendbuff, work->recvbuff,
-              work->redOpArg, 0 * Proto::MaxGroupWidth, 0, 0, work);
-    if (nChildren == 0) {
-      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
-        const ssize_t off = gridOffset + e;
-        prims.send(off, (int)min(chunkCount, channelCount - e));
-      }
-    } else {
-      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
-        const ssize_t off = gridOffset + e;
-        prims.recvReduceSend(off, (int)min(chunkCount, channelCount - e));
-      }
-    }
-  } else {
-    // Broadcast down: recv from parent, write to output, forward to children.
-    Primitives<T, RedOp, FanAsymmetric<1, BINE_AR_MAX_FAN>, /*Direct=*/1, Proto, 0>
-        prims(tid - nthreadsSplit, nthreads - nthreadsSplit, &parent, children,
-              work->sendbuff, work->recvbuff, work->redOpArg,
-              1 * Proto::MaxGroupWidth, 0, 0, work);
-    if (nChildren == 0) {
-      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
-        const ssize_t off = gridOffset + e;
-        prims.recv(off, (int)min(chunkCount, channelCount - e));
-      }
-    } else {
-      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
-        const ssize_t off = gridOffset + e;
-        prims.recvCopySend(off, (int)min(chunkCount, channelCount - e));
-      }
-    }
-  }
+  bineArTree<T, RedOp, Proto>(tid, nthreads, work, children, nChildren, parent, gridOffset,
+                              channelCount, chunkCount, /*fromOutput=*/false);
 }
 
 
@@ -420,7 +431,10 @@ __device__ __forceinline__ void runBineRecDoubling(int tid, int nthreads, ncclDe
 //      the sends never block and every round is posted back to back.
 //      preOp once per contribution (the sends and the first reduction read sendbuff).
 //   2. inter-node: Bine allreduce of the owned segment among the GPUs with my local index
-//      (SEND: RS+AG butterfly, BLOCK_BY_BLOCK: recursive doubling), from recvbuff; postOp here.
+//      (SEND: RS+AG butterfly, BLOCK_BY_BLOCK: recursive doubling, PERMUTATION: pipelined Bine
+//      tree, root rotated per channel and local index), from recvbuff; postOp here.
+//      This is the full-lane AllReduce of Traff & Hunold (arXiv:1910.13373): every GPU of a
+//      node drives its own lane, each lane reduces 1/nLocal of the data across the nodes.
 //   3. intra-node allgather: multicast my final segment to the local peers, gather theirs
 //      (LL / LL128: same pairwise rounds).
 // Every connection carries a single phase. Ops past the end of the slice still run with 0
@@ -558,10 +572,15 @@ __device__ __forceinline__ void runBineHier(int tid, int nthreads, ncclDevWorkCo
   const int64_t len = bineHierSegLen(hg, channelCount, h.localIdx);
   if (h.S > 0 && len > 0) {                  // 2. inter-node, same local index on every node
     const int64_t base = gridOffset + (int64_t)h.localIdx * hg.seg;
-    if (bine->bufferManagement == BLOCK_BY_BLOCK)
+    if (bine->bufferManagement == BLOCK_BY_BLOCK) {
       bineArRecDoubling<T, RedOp, Proto>(tid, nthreads, work, h.S, h.partner, base, len,
                                          chunkCount, /*fromOutput=*/intra);
-    else
+    } else if (bine->bufferManagement == PERMUTATION) {
+      int children[BINE_AR_MAX_FAN], nChildren, parent;
+      ncclBineHierTreeNeighbors(h, ncclShmem.channelId, children, &nChildren, &parent);
+      bineArTree<T, RedOp, Proto>(tid, nthreads, work, children, nChildren, parent, base, len,
+                                  chunkCount, /*fromOutput=*/intra);
+    } else
       bineArButterfly<T, RedOp, Proto>(tid, nthreads, work, h.S, h.x, h.partner, base, len,
                                        chunkCount, /*fromOutput=*/intra);
     bineArWorkBarrier(nthreads);
@@ -1275,6 +1294,8 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 //   other variant + SEND           -> bulk-synchronous butterfly (reduce-scatter + allgather)
 //   other variant + BLOCK_BY_BLOCK -> recursive doubling (small vectors)
 //   HIER                           -> intra RS + inter-node Bine allreduce + intra AG
+//                                     (inter-node: SEND butterfly, BLOCK_BY_BLOCK recursive
+//                                     doubling, PERMUTATION pipelined tree)
 
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineAllReduce(int tid, int nthreads, ncclDevWorkColl *work) {

@@ -1,13 +1,16 @@
 // Host-side model of the Bine AllReduce kernels and their proxy counts:
 //   bulk butterfly (SEND, runBineSend), recursive doubling (BLOCK_BY_BLOCK, runBineRecDoubling)
-//   and the topology-aware kernel (HIER, runBineHier: intra RS + inter-node Bine + intra AG;
-//   SIMPLE scatter / gather and the LL / LL128 pairwise rounds).
+//   pipelined tree (TREE, runBineTree) and the topology-aware kernel (HIER, runBineHier: intra RS
+//   + inter-node Bine (butterfly / recursive doubling / pipelined tree) + intra AG; SIMPLE
+//   scatter / gather and the LL / LL128 pairwise rounds).
 // Uses the real Bine tables (src/graph/bine.cc) and the real geometry (bine_helper.h).
 // Checks: correct results (preOp exactly once, postOp exactly once), matching op sizes on both
 // ends of every connection, no deadlock with 8-slot FIFOs under random scheduling, and
 // kernel op count per connection == proxy registration (SaveProxyBineAr*).
 // Multi-peer ops (scatter, recvReduceCopy from several peers, multicast send, gather) are
-// modelled as one single-peer op per peer, in peer order.
+// modelled as one single-peer op per peer, in peer order, except the tree's fan ops (GEN), which
+// are atomic like the Primitives op: they need every receive FIFO non-empty and every send FIFO
+// non-full.
 #include "bine_helper.h"
 #include <cstdio>
 #include <cstdlib>
@@ -23,8 +26,15 @@ static const u64 PRE = 3, POSTM = 5, POSTA = 7;   // preOp: x*3, postOp: x*5+7
 static const int FIFO = 8;                          // NCCL_STEPS
 
 struct Msg { int n; std::vector<u64> d; };
-enum OpK { SEND_IN, SEND_OUT, RRC_IN, RRC_OUT, RRCS_IN, RRCS_OUT, RECV };
-struct Op { OpK k; int peer; int64_t src, dst; int n; bool post; };
+enum OpK { SEND_IN, SEND_OUT, RRC_IN, RRC_OUT, RRCS_IN, RRCS_OUT, RECV, GEN };
+enum { LOC_NONE, LOC_IN, LOC_OUT };
+// GEN: receive from every rp (summed), add the local operand (loc: LOC_IN applies preOp), postOp,
+// write to recvbuff if wr, send the result to every sp.
+struct Op { OpK k; int peer; int64_t src, dst; int n; bool post;
+            std::vector<int> rp, sp; int loc; bool wr; };
+static Op gen(std::vector<int> rp, std::vector<int> sp, int loc, bool wr, int64_t off, int n, bool post) {
+  Op o{GEN, -1, off, off, n, post}; o.rp = rp; o.sp = sp; o.loc = loc; o.wr = wr; return o;
+}
 
 struct Sim {
   int R; int64_t N, base, end; int eltSize;
@@ -108,8 +118,35 @@ static void planRD(RankPlan& P, Sim& sim, const Grp& G, int64_t chunk) {
   }
 }
 
+// bineArTree: root fuses reduce + broadcast; the others run the up (reduce) and down (broadcast)
+// paths concurrently, one op per chunk each.
+static void planTree(RankPlan& P, const std::vector<int>& children, int parent, int64_t base,
+                     int64_t len, int64_t chunk, bool fromOutput) {
+  const int loc = fromOutput ? LOC_OUT : LOC_IN;
+  Prog up, down;
+  for (int64_t e = 0; e < len; e += chunk) {
+    const int64_t off = base + e;
+    const int n = (int)std::min<int64_t>(chunk, len - e);
+    if (parent < 0) {
+      up.push_back(gen(children, children, loc, /*wr=*/true, off, n, /*post=*/true));
+    } else {
+      up.push_back(gen(children, {parent}, loc, /*wr=*/false, off, n, false));
+      down.push_back(gen({parent}, children, LOC_NONE, /*wr=*/true, off, n, false));
+    }
+  }
+  if (parent < 0) P.phases.push_back({up}); else P.phases.push_back({up, down});
+}
+
 // runBineHier on a layout of nNodes x L ranks (rank = node * L + local index).
-struct Hier { int nNodes, L, hS; std::vector<int> np, ni, no; };
+struct Hier { int nNodes, L, hS; std::vector<int> np, ni, no, ts, tr; std::vector<std::vector<int>> nodeRank; };
+// The real ncclBineHier of rank r (tree part only) and its tree neighbours on channel c.
+static void hierTree(const Hier& H, int r, int c, std::vector<int>& children, int& parent) {
+  ncclBineHier h{}; h.S = H.hS; h.node = r / H.L; h.localIdx = r % H.L; h.nLocal = H.L;
+  h.treeSend = H.ts.data(); h.treeRecv = H.tr.data(); h.nodeRank = H.nodeRank[r % H.L].data();
+  int ch[BINE_AR_MAX_FAN], nc;
+  ncclBineHierTreeNeighbors(h, c, ch, &nc, &parent);
+  children.assign(ch, ch + nc);
+}
 static int hierPeer(int r, int i, int L) { int li = r % L; return (r / L) * L + (i < li ? i : i + 1); }
 static int hierSegOf(int r, int i, int L) { int li = r % L; return i < li ? i : i + 1; }
 static Grp hierGrp(const Hier& H, int r, const BineHierGeom& hg, Sim& sim) {
@@ -141,7 +178,8 @@ static void planHierRounds(RankPlan& P, Sim& sim, const Hier& H, int r, const Bi
   P.phases.push_back({snd, rcv});
 }
 
-static RankPlan planHier(Sim& sim, const Hier& H, int r, int64_t chunk, bool rd, bool rounds) {
+// inter: 0 butterfly (SEND), 1 recursive doubling (BLOCK_BY_BLOCK), 2 tree (PERMUTATION)
+static RankPlan planHier(Sim& sim, const Hier& H, int r, int64_t chunk, int inter, bool rounds, int chan) {
   RankPlan P; const int L = H.L, li = r % L;
   const BineHierGeom hg = bineHierGeom(sim.N, chunk, sim.eltSize, L);
   // what scatter / gather actually move for segment j in op k (prims_simple ScatterGatherOp)
@@ -171,7 +209,12 @@ static RankPlan planHier(Sim& sim, const Hier& H, int r, int64_t chunk, bool rd,
   }
   const Grp G = hierGrp(H, r, hg, sim);
   if (H.hS > 0 && G.end > G.base) {                 // 2. inter-node
-    if (rd) planRD(P, sim, G, chunk); else planBulk(P, sim, G, chunk);
+    if (inter == 1) planRD(P, sim, G, chunk);
+    else if (inter == 2) {
+      std::vector<int> ch; int par;
+      hierTree(H, r, chan, ch, par);
+      planTree(P, ch, par, G.base, G.end - G.base, chunk, G.fromOutput);
+    } else planBulk(P, sim, G, chunk);
   }
   if (L > 1 && rounds) planHierRounds(P, sim, H, r, hg, /*rs=*/false);
   if (L > 1 && !rounds) {                           // 3. intra-node allgather
@@ -198,6 +241,25 @@ static bool step(Sim& sim, int r, const Op& o) {
   auto& I = sim.in[r]; auto& O = sim.out[r];
   auto sendQ = [&](int peer) -> std::deque<Msg>& { return sim.fifo[{r, peer}]; };
   auto recvQ = [&](int peer) -> std::deque<Msg>& { return sim.fifo[{peer, r}]; };
+  if (o.k == GEN) {
+    if (o.n > 0 && (o.src + o.n > sim.end || o.src < sim.base)) { printf("OOB op\n"); sim.bad = true; }
+    for (int p : o.rp) if (recvQ(p).empty()) return false;
+    for (int p : o.sp) if ((int)sendQ(p).size() >= FIFO) return false;
+    std::vector<u64> v(o.n, 0);
+    for (int p : o.rp) {
+      Msg m = recvQ(p).front(); recvQ(p).pop_front(); sim.nRecv[{p, r}]++;
+      if (m.n != o.n) { printf("size mismatch r=%d peer=%d got %d want %d\n", r, p, m.n, o.n); sim.bad = true; continue; }
+      for (int i = 0; i < o.n; ++i) v[i] += m.d[i];
+    }
+    for (int i = 0; i < o.n; ++i) {
+      if (o.loc == LOC_IN) v[i] += I[o.src + i] * PRE;
+      if (o.loc == LOC_OUT) v[i] += O[o.src + i];
+      if (o.post) v[i] = post(v[i]);
+    }
+    if (o.wr) for (int i = 0; i < o.n; ++i) O[o.dst + i] = v[i];
+    for (int p : o.sp) { sendQ(p).push_back({o.n, v}); sim.nSend[{r, p}]++; }
+    return true;
+  }
   bool needRecv = (o.k == RRC_IN || o.k == RRC_OUT || o.k == RRCS_IN || o.k == RRCS_OUT || o.k == RECV);
   bool needSend = (o.k == SEND_IN || o.k == SEND_OUT || o.k == RRCS_IN || o.k == RRCS_OUT);
   if (o.n > 0 && (o.src < 0 || o.src + o.n > sim.end || o.src < sim.base)) { printf("OOB op\n"); sim.bad = true; }
@@ -291,7 +353,10 @@ static int check(Sim& sim, std::vector<RankPlan>& plans, unsigned seed, const ch
 }
 
 // Flat kernels over 1 << S ranks.
-static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed, bool rd = false) {
+// kind: 0 butterfly (SEND), 1 recursive doubling (BLOCK_BY_BLOCK), 2 tree (variant TREE, channel chan)
+static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed, int kind = 0,
+                int chan = 0) {
+  const bool rd = kind == 1;
   Sim sim; sim.R = 1 << S; sim.N = N; sim.base = base; sim.end = base + N; sim.eltSize = eltSize;
   std::vector<int> partners(sim.R * S), index(sim.R), order(sim.R);
   ncclGetBineButterflyDdbl(sim.R, S, partners.data(), index.data(), order.data());
@@ -303,31 +368,50 @@ static int test(int S, int64_t N, int64_t base, int64_t chunk, int eltSize, unsi
   const BineArGeom g = bineArGeom(N, chunk, eltSize, sim.R);
   if ((int64_t)g.nLoops * sim.R * g.C < N || g.C > g.Cmax || g.C < 1) { printf("bad geom\n"); return 1; }
   std::vector<RankPlan> plans(sim.R);
-  for (int r = 0; r < sim.R; ++r) {
-    Grp G; G.S = S; G.R = sim.R; G.x = bineSendIndex(index.data(), r, S); G.base = base; G.end = base + N;
-    G.fromOutput = false; for (int s = 0; s < S; ++s) G.partner.push_back(px(r, s));
-    if (rd) planRD(plans[r], sim, G, chunk); else planBulk(plans[r], sim, G, chunk);
-  }
   std::map<std::pair<int,int>, long> pSend, pRecv;
-  for (int r = 0; r < sim.R; ++r) for (int s = 0; s < S; ++s) {
-    long n = rd ? (long)((N + chunk - 1) / chunk)                 // SaveProxyBineArRecDoubling
-                : 2L * g.nLoops * bineArPieces(g, 1 << s);        // SaveProxyBineArButterfly
-    pSend[{r, px(r, s)}] += n; pRecv[{px(r, s), r}] += n;
+  if (kind == 2) {                                                // runBineTree / SaveProxyBineTree
+    std::vector<int> ts(sim.R * S), tr(sim.R * S);
+    ncclGetBineTree(sim.R, S, ts.data(), tr.data());
+    const int root = ncclBineArRoot(chan, sim.R);
+    const long n = (long)((N + chunk - 1) / chunk);
+    for (int r = 0; r < sim.R; ++r) {
+      int ch[BINE_AR_MAX_FAN], nc, par;
+      ncclBineArTreeNeighbors(ts.data(), tr.data(), sim.R, S, root, r, ch, &nc, &par);
+      planTree(plans[r], std::vector<int>(ch, ch + nc), par, base, N, chunk, /*fromOutput=*/false);
+      for (int i = 0; i < nc; ++i) { pSend[{r, ch[i]}] += n; pRecv[{ch[i], r}] += n; }
+      if (par >= 0) { pSend[{r, par}] += n; pRecv[{par, r}] += n; }
+    }
+  } else {
+    for (int r = 0; r < sim.R; ++r) {
+      Grp G; G.S = S; G.R = sim.R; G.x = bineSendIndex(index.data(), r, S); G.base = base; G.end = base + N;
+      G.fromOutput = false; for (int s = 0; s < S; ++s) G.partner.push_back(px(r, s));
+      if (rd) planRD(plans[r], sim, G, chunk); else planBulk(plans[r], sim, G, chunk);
+    }
+    for (int r = 0; r < sim.R; ++r) for (int s = 0; s < S; ++s) {
+      long n = rd ? (long)((N + chunk - 1) / chunk)                 // SaveProxyBineArRecDoubling
+                  : 2L * g.nLoops * bineArPieces(g, 1 << s);        // SaveProxyBineArButterfly
+      pSend[{r, px(r, s)}] += n; pRecv[{px(r, s), r}] += n;
+    }
   }
-  char tag[96]; snprintf(tag, sizeof tag, "S=%d N=%lld rd=%d", S, (long long)N, rd);
+  char tag[96]; snprintf(tag, sizeof tag, "S=%d N=%lld kind=%d chan=%d", S, (long long)N, kind, chan);
   return check(sim, plans, seed, tag, pSend, pRecv);
 }
 
 // Hierarchical kernel over nNodes x L ranks.
-static int testHier(int nNodes, int L, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed, bool rd,
-                    bool rounds) {
+static int testHier(int nNodes, int L, int64_t N, int64_t base, int64_t chunk, int eltSize, unsigned seed, int inter,
+                    bool rounds, int chan = 0) {
+  const bool rd = inter == 1;
   Hier H; H.nNodes = nNodes; H.L = L; H.hS = 0; while ((1 << H.hS) < nNodes) ++H.hS;
   if (H.hS) { H.np.resize(nNodes * H.hS); H.ni.resize(nNodes); H.no.resize(nNodes);
-              ncclGetBineButterflyDdbl(nNodes, H.hS, H.np.data(), H.ni.data(), H.no.data()); }
+              ncclGetBineButterflyDdbl(nNodes, H.hS, H.np.data(), H.ni.data(), H.no.data());
+              H.ts.resize(nNodes * H.hS); H.tr.resize(nNodes * H.hS);
+              ncclGetBineTree(nNodes, H.hS, H.ts.data(), H.tr.data()); }
+  H.nodeRank.assign(L, std::vector<int>(nNodes));
+  for (int li = 0; li < L; ++li) for (int n = 0; n < nNodes; ++n) H.nodeRank[li][n] = n * L + li;
   Sim sim; sim.R = nNodes * L; sim.N = N; sim.base = base; sim.end = base + N; sim.eltSize = eltSize;
   initData(sim);
   std::vector<RankPlan> plans;
-  for (int r = 0; r < sim.R; ++r) plans.push_back(planHier(sim, H, r, chunk, rd, rounds));
+  for (int r = 0; r < sim.R; ++r) plans.push_back(planHier(sim, H, r, chunk, inter, rounds, chan));
   // SaveProxyBineArHier
   std::map<std::pair<int,int>, long> pSend, pRecv;
   const BineHierGeom hg = bineHierGeom(N, chunk, eltSize, L);
@@ -340,14 +424,22 @@ static int testHier(int nNodes, int L, int64_t N, int64_t base, int64_t chunk, i
     const Grp G = hierGrp(H, r, hg, sim);
     const int64_t len = G.end - G.base;
     if (H.hS == 0 || len == 0) continue;
+    if (inter == 2) {                               // tree: one op per chunk, every tree link
+      const long n = (long)((len + chunk - 1) / chunk);
+      std::vector<int> ch; int par;
+      hierTree(H, r, chan, ch, par);
+      for (int c : ch) { pSend[{r, c}] += n; pRecv[{c, r}] += n; }
+      if (par >= 0) { pSend[{r, par}] += n; pRecv[{par, r}] += n; }
+      continue;
+    }
     const BineArGeom g = bineArGeom(len, chunk, eltSize, nNodes);
     for (int s = 0; s < H.hS; ++s) {
       const long n = rd ? (long)((len + chunk - 1) / chunk) : 2L * g.nLoops * bineArPieces(g, 1 << s);
       pSend[{r, G.partner[s]}] += n; pRecv[{G.partner[s], r}] += n;
     }
   }
-  char tag[128]; snprintf(tag, sizeof tag, "HIER nodes=%d L=%d N=%lld chunk=%lld rd=%d rounds=%d", nNodes, L,
-                          (long long)N, (long long)chunk, rd, rounds);
+  char tag[160]; snprintf(tag, sizeof tag, "HIER nodes=%d L=%d N=%lld chunk=%lld inter=%d rounds=%d chan=%d", nNodes, L,
+                          (long long)N, (long long)chunk, inter, rounds, chan);
   return check(sim, plans, seed, tag, pSend, pRecv);
 }
 
@@ -361,6 +453,13 @@ int main() {
       fails += test(S, N, /*base=*/(N % 3) * 16, ch, elt, 1234 + runs, rd);
       ++runs;
     }
+  // flat pipelined tree (S <= BINE_AR_MAX_FAN), a few channels (the root rotates)
+  for (int S = 1; S <= 7; ++S)
+    for (int64_t N : Ns) for (int64_t ch : chunks) for (int chan : {0, 1, 5}) {
+      if ((long long)N * (1 << S) > 3000000) continue;
+      fails += test(S, N, (N % 3) * 16, ch, 4, 555 + runs, /*kind=*/2, chan);
+      ++runs;
+    }
   for (int64_t N : {1000LL, 20000LL}) {
     fails += test(8, N, 32, 64, 4, 99 + runs); ++runs;
     fails += test(7, N, 0, 128, 4, 7 + runs); ++runs;
@@ -369,11 +468,13 @@ int main() {
   // hierarchical: node counts x GPUs per node (L = 3 too: the geometry must not assume 2^k)
   for (int nNodes : {1, 2, 4, 8, 16}) for (int L : {1, 2, 3, 4, 8}) {
     if (nNodes * L < 2) continue;
-    for (int64_t N : Ns) for (int64_t ch : chunks) for (int rd = 0; rd < 2; ++rd) for (int ro = 0; ro < 2; ++ro) {
-      if ((long long)N * nNodes * L > 3000000) continue;
-      fails += testHier(nNodes, L, N, (N % 3) * 16, ch, (N % 2) ? 4 : 2, 4321 + runs, rd, ro);
-      ++runs;
-    }
+    for (int64_t N : Ns) for (int64_t ch : chunks) for (int inter = 0; inter < 3; ++inter)
+      for (int ro = 0; ro < 2; ++ro) for (int chan : {0, 3}) {
+        if ((long long)N * nNodes * L > 3000000) continue;
+        if (chan != 0 && (inter != 2 || nNodes == 1)) continue;   // only the tree depends on the channel
+        fails += testHier(nNodes, L, N, (N % 3) * 16, ch, (N % 2) ? 4 : 2, 4321 + runs, inter, ro, chan);
+        ++runs;
+      }
   }
   printf("%d runs, %d failures\n", runs, fails);
   return fails != 0;

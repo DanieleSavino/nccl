@@ -1008,7 +1008,8 @@ static ncclResult_t SaveProxyBineArRecDoubling(struct ncclComm* comm, struct ncc
 //   intra-node: nChunks ops per local peer and direction for the reduce-scatter, as many again
 //               for the allgather (every op is issued, even with 0 elements);
 //   inter-node: the owned segment (if not empty), with the AR butterfly or recursive doubling
-//               counts among nNodes ranks.
+//               counts among nNodes ranks, or (PERMUTATION, pipelined tree) one op per chunk on
+//               every tree connection of this channel, both directions.
 static ncclResult_t SaveProxyBineArHier(struct ncclComm* comm, struct ncclChannel* channel,
                                         struct ncclProxyOp* op, bool* justInquire, int chunkSteps) {
   const struct ncclBineHier& h = comm->bineHost.hier;
@@ -1023,9 +1024,22 @@ static ncclResult_t SaveProxyBineArHier(struct ncclComm* comm, struct ncclChanne
     }
   const int64_t len = bineHierSegLen(hg, channelCount, h.localIdx);
   if (h.S == 0 || len == 0) return ncclSuccess;
+  const long rdOps = (long)((len + (int64_t)op->bineChunkCount - 1) / (int64_t)op->bineChunkCount);
+  if (channel->bine.bufferManagement == PERMUTATION) {
+    int children[BINE_AR_MAX_FAN], nChildren, parent;
+    ncclBineHierTreeNeighbors(h, channel->id, children, &nChildren, &parent);
+    for (int i = 0; i < nChildren; ++i) {
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, children[i], true,  rdOps, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, children[i], false, rdOps, chunkSteps));
+    }
+    if (parent >= 0) {
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, parent, false, rdOps, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, parent, true,  rdOps, chunkSteps));
+    }
+    return ncclSuccess;
+  }
   const bool rd = (channel->bine.bufferManagement == BLOCK_BY_BLOCK);
   const BineArGeom g = bineArGeom(len, (int64_t)op->bineChunkCount, op->bineEltSize, 1 << h.S);
-  const long rdOps = (long)((len + (int64_t)op->bineChunkCount - 1) / (int64_t)op->bineChunkCount);
   for (int s = 0; s < h.S; ++s) {
     const long n = rd ? rdOps : 2L * g.nLoops * bineArPieces(g, 1 << s);
     NCCLCHECK(bineReg(comm, channel, op, justInquire, h.partner[s], true,  n, chunkSteps));

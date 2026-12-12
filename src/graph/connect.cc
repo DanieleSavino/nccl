@@ -304,7 +304,7 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
   }
   h->S = d->S = S;
 
-  // ---- 2b. hierarchy (NCCL_BINE_VARIANT=HIER): node-level Bine butterfly ----
+  // ---- 2b. hierarchy (NCCL_BINE_VARIANT=HIER): node-level Bine butterfly and tree ----
   struct ncclBineHier* hi = &h->hier;
   memset(hi, 0, sizeof(*hi));
   for (int i = 0; i < BINE_AR_MAX_FAN; ++i) hi->localPeers[i] = -1;
@@ -321,6 +321,7 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
       hi->nLocal = L;
       hi->localIdx = li;
       hi->S = hS;
+      hi->node = node;
       for (int i = 0; i < L - 1; ++i)
         hi->localPeers[i] = comm->nodeRanks[node].localRankToRank[i < li ? i : i + 1];
       if (hS > 0) {
@@ -331,18 +332,46 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
         hi->x = bineSendIndex(ni, node, hS);
         for (int st = 0; st < hS; ++st)
           hi->partner[st] = comm->nodeRanks[bineSendPartner(np, node, st, hS)].localRankToRank[li];
+        int* ts = ncclMemoryStackAlloc<int>(&comm->memPermanent, (size_t)nNodes * hS);
+        int* tr = ncclMemoryStackAlloc<int>(&comm->memPermanent, (size_t)nNodes * hS);
+        int* nr = ncclMemoryStackAlloc<int>(&comm->memPermanent, nNodes);
+        ncclGetBineTree(nNodes, hS, ts, tr);
+        for (int n = 0; n < nNodes; ++n) nr[n] = comm->nodeRanks[n].localRankToRank[li];
+        hi->treeSend = ts;
+        hi->treeRecv = tr;
+        hi->nodeRank = nr;
       }
-      hi->ok = 1;
+      hi->ok = BINE_HIER_OK | (hS <= BINE_AR_MAX_FAN ? BINE_HIER_TREE_OK : 0);
     }
     if (variant == HIER && !hi->ok)
       INFO(NCCL_INIT, "Bine: HIER unavailable (%d nodes, %d local ranks on this node): needs the same "
            "number of GPUs (<= %d) on every node and a power-of-two node count", nNodes, L,
            BINE_AR_MAX_FAN + 1);
+    else if (variant == HIER && bufMgmt == PERMUTATION && !(hi->ok & BINE_HIER_TREE_OK))
+      INFO(NCCL_INIT, "Bine: HIER tree (PERMUTATION) unavailable: %d nodes, at most %d supported",
+           nNodes, 1 << BINE_AR_MAX_FAN);
+  }
+  // Device copy: same layout, the node-level tables in device memory.
+  struct ncclBineHier dh = *hi;
+  if (hi->S > 0) {
+    const int nNodes = 1 << hi->S;
+    struct { const int** dev; const int* host; size_t n; } htbl[] = {
+      { &dh.treeSend, hi->treeSend, (size_t)nNodes * hi->S },
+      { &dh.treeRecv, hi->treeRecv, (size_t)nNodes * hi->S },
+      { &dh.nodeRank, hi->nodeRank, (size_t)nNodes },
+    };
+    for (auto& t : htbl) {
+      int* dp = nullptr;
+      NCCLCHECK(ncclCudaCalloc(&dp, t.n, comm->memManager));
+      ncclCommPushCudaFree(comm, dp);
+      NCCLCHECK(ncclCudaMemcpy(dp, const_cast<int*>(t.host), t.n));
+      *t.dev = dp;
+    }
   }
   struct ncclBineHier* dHier = nullptr;
   NCCLCHECK(ncclCudaCalloc(&dHier, 1, comm->memManager));
   ncclCommPushCudaFree(comm, dHier);
-  NCCLCHECK(ncclCudaMemcpy(dHier, hi, 1));
+  NCCLCHECK(ncclCudaMemcpy(dHier, &dh, 1));
 
   // ---- 3. channels ----
   for (int c = 0; c < MAXCHANNELS; ++c) {

@@ -443,4 +443,7 @@ public:
   __device__ void recvReduceCopySendFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
     return GenericOp<1, 1, Output, Output>(srcIx, outIx, eltN, postOp);
   }
+  __device__ void recvReduceSendFromOutput(intptr_t srcIx, int eltN, bool postOp=false) {
+    return GenericOp<1, 1, Output, -1>(srcIx, -1, eltN, postOp);
+  }
 };

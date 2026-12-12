@@ -51,9 +51,16 @@ static inline void bineKernelPeers(const ncclBineTables& t, int rank, int channe
   case BINE_KERNEL_AR_RD:
     addPartners(false);
     break;
-  case BINE_KERNEL_AR_HIER:                 // local GPUs + same-local-index GPUs of partner nodes
+  case BINE_KERNEL_AR_HIER:                 // local GPUs + same-local-index GPUs of other nodes
     for (int i = 0; i < t.hier.nLocal - 1; ++i) add(t.hier.localPeers[i]);
-    for (int s = 0; s < t.hier.S; ++s) add(t.hier.partner[s]);
+    if (bm == PERMUTATION && t.hier.S > 0) {  // node-level tree of this channel
+      int children[BINE_AR_MAX_FAN], nChildren, parent;
+      ncclBineHierTreeNeighbors(t.hier, channelId, children, &nChildren, &parent);
+      for (int i = 0; i < nChildren; ++i) add(children[i]);
+      add(parent);
+    } else {                                  // butterfly / recursive doubling partners
+      for (int s = 0; s < t.hier.S; ++s) add(t.hier.partner[s]);
+    }
     break;
   default:
     break;

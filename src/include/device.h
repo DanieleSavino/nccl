@@ -207,7 +207,7 @@ struct ncclBine {
   int* order;
   ncclBineBufferManagement_t bufferManagement;
   ncclBineVariant_t variant;
-  int hierOk;                 // ncclBineHier::ok (read by the dispatch)
+  int hierOk;                 // ncclBineHier::ok, BINE_HIER_* flags (read by the dispatch)
   struct ncclBineHier* hier;  // NCCL_BINE_VARIANT=HIER layout of this rank, device memory
                               // (by pointer: ncclDevChannel must fit one warp-wide load)
 };

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the host-side Bine simulator (no GPU, no allocation needed).
-#   sim_ar : AllReduce kernels (device/all_reduce.h: runBineSend, runBineRecDoubling, runBineHier)
+#   sim_ar : AllReduce kernels (device/all_reduce.h: runBineSend, runBineRecDoubling, runBineTree,
+#            runBineHier with butterfly / recursive doubling / tree inter-node phase)
 #            + proxy counts
 #   tools/bine_sim/run.sh            build + run (expect "0 failures")
 #   tools/bine_sim/run.sh --mutate   also check that seeded bugs are caught
@@ -46,4 +47,9 @@ mut "HIER: scatter ignores skip"          's/static int hierSegOf(int r, int i, 
 mut "HIER: proxy undercounts intra"       's/pSend\[{r, q}\] += 2L \* hg.nChunks;/pSend[{r, q}] += hg.nChunks;/'
 mut "HIER rounds: receive from wrong peer" 's/const int to = (li + q) % L, from = (li - q + L) % L;/const int to = (li + q) % L, from = (li + q) % L;/'
 mut "HIER rounds: preOp in every round"    's/const OpK kk = !rs ? RECV : (q == 1 ? RRC_IN : RRC_OUT);/const OpK kk = !rs ? RECV : RRC_IN;/'
+mut "TREE: up path ignores fromOutput"     's/const int loc = fromOutput ? LOC_OUT : LOC_IN;/const int loc = LOC_IN;/'
+mut "TREE: no postOp at the root"          's|up.push_back(gen(children, children, loc, /\*wr=\*/true, off, n, /\*post=\*/true));|up.push_back(gen(children, children, loc, /*wr=*/true, off, n, /*post=*/false));|'
+mut "TREE: down path skips forwarding"     's|down.push_back(gen({parent}, children, LOC_NONE|down.push_back(gen({parent}, {}, LOC_NONE|'
+mut "HIER tree: proxy undercounts"         's|const long n = (long)((len + chunk - 1) / chunk);|const long n = (long)(len / chunk);|'
+mut "HIER tree: lanes use the wrong GPUs"  's/H.nodeRank\[li\]\[n\] = n \* L + li;/H.nodeRank[li][n] = n * L;/'
 rm -f "$HERE/mut.cc" "$HERE/mut"

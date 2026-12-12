@@ -928,6 +928,9 @@ private:
   __device__ __forceinline__ void recvReduceCopySendFromOutput(intptr_t srcIx, intptr_t outIx, int eltN, bool postOp=false) {
     genericOp<0, 0, 1, 1, Output, Output>(srcIx, outIx, eltN, postOp);
   }
+  __device__ __forceinline__ void recvReduceSendFromOutput(intptr_t srcIx, int eltN, bool postOp=false) {
+    genericOp<0, 0, 1, 1, Output, -1>(srcIx, -1, eltN, postOp);
+  }
 
   __device__ __forceinline__ void recvReduceSend(intptr_t inpIx, int eltN, bool postOp=false) {
     genericOp<0, 0, 1, 1, Input, -1>(inpIx, -1, eltN, postOp);
