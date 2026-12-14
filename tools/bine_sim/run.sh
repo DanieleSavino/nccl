@@ -3,10 +3,16 @@
 #   sim_ar : AllReduce kernels (device/all_reduce.h: runBineSend, runBineRecDoubling, runBineTree,
 #            runBineHier with butterfly / recursive doubling / tree inter-node phase)
 #            + proxy counts
-#   tools/bine_sim/run.sh            build + run (expect "0 failures")
+#   sim_ag : hierarchical AllGather (device/all_gather.h: runBineAgHier: butterfly / tree
+#            inter-node phase, SIMPLE gather / pairwise-round intra-node phase, regular and
+#            irregular rank layouts, in place or not) + proxy counts (SaveProxyBineAgRsHier)
+#   sim_rs : hierarchical ReduceScatter (device/reduce_scatter.h: runBineRsHier: SIMPLE scatter /
+#            pairwise-round intra-node phase, butterfly / tree inter-node phase, preOp / postOp
+#            once, in place or not) + proxy counts (SaveProxyBineAgRsHier)
+#   tools/bine_sim/run.sh            build + run (expect "0 failures" three times)
 #   tools/bine_sim/run.sh --mutate   also check that seeded bugs are caught
 # Needs build/include (nccl.h etc.), i.e. at least one prior `make` configure/build.
-# Build outputs stay in this directory (sim_ar, mut.cc, mut).
+# Build outputs stay in this directory (sim_ar, sim_ag, sim_rs, mut.cc, mut).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -17,7 +23,11 @@ CXXFLAGS=(-O2 -std=c++17 -DNCCL_OS_LINUX -I"$ROOT" -I"$ROOT/src" -I"$ROOT/src/in
 build() { g++ "${CXXFLAGS[@]}" "$1" "$ROOT/src/graph/bine.cc" -o "$2"; }
 
 build "$HERE/sim_ar.cc" "$HERE/sim_ar"
+build "$HERE/sim_ag.cc" "$HERE/sim_ag"
+build "$HERE/sim_rs.cc" "$HERE/sim_rs"
 "$HERE/sim_ar" | tail -15
+"$HERE/sim_ag" | tail -15
+"$HERE/sim_rs" | tail -15
 
 [[ "${1:-}" == "--mutate" ]] || exit 0
 
@@ -29,7 +39,7 @@ mut() {
   cmp -s "$SRC" "$HERE/mut.cc" && { echo "$name: sed did not apply"; return; }
   build "$HERE/mut.cc" "$HERE/mut" 2>/dev/null || { echo "$name: build failed"; return; }
   local out rc=0
-  out="$(ulimit -c 0; "$HERE/mut" 2>&1)" || rc=$?
+  out="$(ulimit -c 0; BINE_SIM_STOP_AFTER=5 "$HERE/mut" 2>&1)" || rc=$?
   (( rc > 1 )) && { echo "$name -> CRASH (exit $rc)"; return; }
   echo "$name -> $(sort <<<"$out" | uniq -c | sort -rn | head -3 | tr '\n' ';')"
 }
@@ -52,4 +62,31 @@ mut "TREE: no postOp at the root"          's|up.push_back(gen(children, childre
 mut "TREE: down path skips forwarding"     's|down.push_back(gen({parent}, children, LOC_NONE|down.push_back(gen({parent}, {}, LOC_NONE|'
 mut "HIER tree: proxy undercounts"         's|const long n = (long)((len + chunk - 1) / chunk);|const long n = (long)(len / chunk);|'
 mut "HIER tree: lanes use the wrong GPUs"  's/H.nodeRank\[li\]\[n\] = n \* L + li;/H.nodeRank[li][n] = n * L;/'
+SRC="$HERE/sim_ag.cc"
+mut "AG HIER butterfly: receives its own half"  's/for (int p = other; p < other + span; ++p)/for (int p = mine; p < mine + span; ++p)/'
+mut "AG HIER: posRank in node order"            's/Y.posRank\[li\]\[p\] = Y.nodeRank\[li\]\[bineSendOrder(Y.no.data(), p, Y.hS)\];/Y.posRank[li][p] = Y.nodeRank[li][p];/'
+mut "AG HIER: fused step 0 reads recvbuff"      's/if (copyHere) snd.push_back(op1(COPYSEND,/if (copyHere) snd.push_back(op1(SENDO,/'
+mut "AG HIER gather: own index not skipped"     's/if (i >= mine) pOffset += count;/(void)0;/'
+mut "AG HIER gather on irregular layouts"       's/if (c.simple \&\& (h.ok \& BINE_HIER_CONSEC))/if (c.simple)/'
+mut "AG HIER rounds: receive from wrong peer"   's/const int to = (mine + r) % L, from = (mine - r + L) % L;/const int to = (mine + r) % L, from = (mine + r) % L;/'
+mut "AG HIER tree: down path skips forwarding"  's/down.push_back(op1(RECV, {parent}, children,/down.push_back(op1(RECV, {parent}, {},/'
+mut "AG HIER tree: proxy overcounts parent"     's/reg(h.nodeRank\[pn\], false, own \* nCh)/reg(h.nodeRank[pn], false, nNodes * nCh)/'
+mut "AG HIER proxy: intra counts"               's/reg(h.localPeers\[i\], true, nNodes \* nCh);/reg(h.localPeers[i], true, (nNodes + 1) * nCh);/'
+SRC="$HERE/sim_rs.cc"
+mut "RS HIER butterfly: receives the other half"        's/for (int p = mine; p < mine + span; ++p)/for (int p = other; p < other + span; ++p)/'
+mut "RS HIER butterfly: preOp in every step"            's/const Loc loc = first ? LOC_IN : LOC_OUT;/const Loc loc = LOC_IN;/'
+mut "RS HIER butterfly: postOp in every step"           's/const bool first = !intra \&\& s == h.S - 1, post = s == 0;/const bool first = !intra \&\& s == h.S - 1, post = true;/'
+mut "RS HIER: inter-node reads raw input after intra"   's/const bool first = !intra \&\& s == h.S - 1, post/const bool first = s == h.S - 1, post/'
+mut "RS HIER: posRank in node order"                    's/Y.posRank\[li\]\[p\] = Y.nodeRank\[li\]\[bineSendOrder(Y.no.data(), p, Y.hS)\];/Y.posRank[li][p] = Y.nodeRank[li][p];/'
+mut "RS HIER scatter: own index not skipped"            's/if (i >= mine) pOffset += count;/(void)0;/'
+mut "RS HIER scatter on irregular layouts"              's/if (c.simple \&\& (h.ok \& BINE_HIER_CONSEC))/if (c.simple)/'
+mut "RS HIER single node: no postOp"                    's/toRecv ? off - (int64_t)b \* count : off, k, toRecv));/toRecv ? off - (int64_t)b * count : off, k, false));/'
+mut "RS HIER rounds: receive from wrong peer"           's/const int to = (mine + r) % L, from = (mine - r + L) % L;/const int to = (mine + r) % L, from = (mine + r) % L;/'
+mut "RS HIER rounds: preOp in every round"              's/if (first) rcv.push_back(gen({myNode\[from\]}, {}, LOC_IN/if (true) rcv.push_back(gen({myNode[from]}, {}, LOC_IN/'
+mut "RS HIER: no final copy"                            's/if (finalInSend \&\& !sim.inPlace)/if (false)/'
+mut "RS HIER tree: root forgets postOp for children"    's/up.push_back(gen(children, {children\[i\]}, loc, B_SEND, blk(b) + e, false, B_SEND, -1, n, true));/up.push_back(gen(children, {children[i]}, loc, B_SEND, blk(b) + e, false, B_SEND, -1, n, false));/'
+mut "RS HIER tree: up path reads raw input after intra" 's/const Loc loc = intra ? LOC_OUT : LOC_IN;/const Loc loc = LOC_IN;/'
+mut "RS HIER tree: down path skips relaying"            's/for (int k = 0; k < cnt; ++k) down.push_back/for (int k = 0; k < cnt - 1; ++k) down.push_back/'
+mut "RS HIER tree: proxy uses the AG counts"            's/const bool rs = true;/const bool rs = false;/'
+mut "RS HIER proxy: intra counts"                       's/reg(h.localPeers\[i\], true, nNodes \* nCh);/reg(h.localPeers[i], true, (nNodes + 1) * nCh);/'
 rm -f "$HERE/mut.cc" "$HERE/mut"

@@ -1048,6 +1048,56 @@ static ncclResult_t SaveProxyBineArHier(struct ncclComm* comm, struct ncclChanne
   return ncclSuccess;
 }
 
+// Hierarchical AllGather (device/all_gather.h: runBineAgHier) and ReduceScatter
+// (device/reduce_scatter.h: runBineRsHier). One op per (block, chunk):
+//   intra-node: nNodes blocks per local peer and direction (SIMPLE gather / scatter and pairwise
+//               rounds issue the same ops);
+//   inter-node, butterfly (SEND / BLOCK_BY_BLOCK): 2^s blocks to and from the step-s partner
+//               (AG doubling, RS halving: same counts);
+//   inter-node, tree (PERMUTATION): AG: a child sends its subtree's blocks up and receives all
+//               nNodes blocks down; RS the other way round (all blocks reduced up, the subtree's
+//               blocks scattered down).
+static ncclResult_t SaveProxyBineAgRsHier(struct ncclComm* comm, struct ncclChannel* channel,
+                                          struct ncclProxyOp* op, bool* justInquire, int chunkSteps) {
+  const struct ncclBineHier& h = comm->bineHost.hier;
+  const bool rs = (op->coll == ncclFuncReduceScatter);
+  const long nCh = (long)bineAgHierChunks((int64_t)op->bineChannelCount, (int64_t)op->bineChunkCount);
+  if (nCh == 0) return ncclSuccess;                   // kernel returns early too
+  const int nNodes = 1 << h.S;
+  if (h.S > 0 && channel->bine.bufferManagement == PERMUTATION) {
+    int childNode[BINE_AR_MAX_FAN], nChildren, parentNode;
+    ncclBineHierTreeNodes(h, channel->id, childNode, &nChildren, &parentNode);
+    const int root = ncclBineHierTreeRoot(h, channel->id);
+    long ownBlocks = 1;
+    for (int i = 0; i < nChildren; ++i) {
+      const long up = ncclBineTreeSubtreeSize(h.treeRecv, nNodes, h.S, root, childNode[i]);
+      ownBlocks += up;
+      const int child = h.nodeRank[childNode[i]];
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, child, true,  (rs ? nNodes : up) * nCh, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, child, false, (rs ? up : nNodes) * nCh, chunkSteps));
+    }
+    if (ownBlocks != ncclBineTreeSubtreeSize(h.treeRecv, nNodes, h.S, root, h.node)) {
+      WARN("Bine HIER tree: subtree sizes inconsistent on rank %d channel %d", comm->rank, channel->id);
+      return ncclInternalError;
+    }
+    if (parentNode >= 0) {
+      const int parent = h.nodeRank[parentNode];
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, parent, false, (rs ? nNodes : ownBlocks) * nCh, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, parent, true,  (rs ? ownBlocks : nNodes) * nCh, chunkSteps));
+    }
+  } else {
+    for (int s = 0; s < h.S; ++s) {
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, h.partner[s], true,  (1L << s) * nCh, chunkSteps));
+      NCCLCHECK(bineReg(comm, channel, op, justInquire, h.partner[s], false, (1L << s) * nCh, chunkSteps));
+    }
+  }
+  for (int i = 0; i < h.nLocal - 1; ++i) {
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, h.localPeers[i], true,  nNodes * nCh, chunkSteps));
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, h.localPeers[i], false, nNodes * nCh, chunkSteps));
+  }
+  return ncclSuccess;
+}
+
 // PAT-scheduled AllGather (device/all_gather.h: runBine*Pat, include/bine_ag.h). The ops are
 // counted by running the same scheduler the kernel runs; dimension d talks to dimPeer(d).
 template <typename Algo, typename DimPeer>
@@ -1131,6 +1181,8 @@ static ncclResult_t SaveProxyBine(struct ncclComm* comm, struct ncclChannel* cha
   case BINE_KERNEL_PAT:    ret = SaveProxyBineAgPat(comm, channel, op, justInquire);              break;
   case BINE_KERNEL_AR_RD:  ret = SaveProxyBineArRecDoubling(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_AR_HIER: ret = SaveProxyBineArHier(comm, channel, op, justInquire, chunkSteps); break;
+  case BINE_KERNEL_AG_HIER:
+  case BINE_KERNEL_RS_HIER: ret = SaveProxyBineAgRsHier(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_BUTTERFLY:
     if (coll == ncclFuncAllReduce)
       ret = SaveProxyBineArButterfly(comm, channel, op, justInquire, chunkSteps);

@@ -678,6 +678,349 @@ __device__ __forceinline__ void runBineTree(int tid, int nthreads, ncclDevWorkCo
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Topology aware (NCCL_BINE_VARIANT=HIER, any protocol): full-lane reduce-scatter
+// ---------------------------------------------------------------------------
+// Traff & Hunold, arXiv:1910.13373: the dual of the full-lane allgather (Listing 5), its two
+// phases reversed. nLocal GPUs per node, nNodes = 1 << hier.S; the GPUs with the same local index
+// form a lane, block b of sendbuff is destined to rank b.
+//   1. intra-node reduce-scatter: local GPU j gets the node sum of the nNodes blocks of lane j
+//      (rankOf[n * nLocal + j], every node n): its own input plus every local peer's.
+//      SIMPLE + node-consecutive ranks (BINE_HIER_CONSEC): one scatter (block of local j to local
+//      j, all peers at once) and one fan-in recvReduceCopy per (node, chunk). Otherwise (LL /
+//      LL128, or an irregular layout) pairwise rounds r = 1..nLocal-1: send to local
+//      (i+r) % nLocal, receive from (i-r) % nLocal. A round-r op only waits for round-r ops of
+//      other GPUs, so the rounds cannot deadlock. Both versions issue the same ops on every
+//      connection, the proxy cannot tell them apart.
+//   2. inter-node reduce-scatter inside my lane: afterwards I hold my block, reduced everywhere.
+//      SEND / BLOCK_BY_BLOCK: Bine butterfly over the nodes, distance halving (the AllGather
+//      butterfly run backwards), the lane blocks addressed in place through posRank: no
+//      permutation, no redistribution.
+//      PERMUTATION: pipelined Bine tree over the nodes (every block reduced up, each block
+//      scattered down to its owner), the root rotated by channel and local index as in the
+//      AllReduce (ncclBineHierTreeRoot).
+// Buffers: like the flat RS butterflies, partial sums are kept in sendbuff (my lane's blocks are
+// overwritten) as soon as there is more than one node. On a single node phase 1 reduces straight
+// into recvbuff. preOp exactly once per contribution: only ops reading raw input (the first
+// one touching an element) use the Input variants, every later one reads the partial sum through
+// the *FromOutput variants. postOp only in the reduction that completes a block. The butterfly's
+// last step and the tree root finish my block in sendbuff (the *FromOutput ops write where they
+// read), then it is copied to recvbuff (nothing to copy in place); a tree non-root receives its
+// block straight into recvbuff.
+// Slice mode: each channel moves columns [gridOffset, gridOffset + channelCount) of every block,
+// one op per (block, chunk) of <= chunkCount elements. Proxy: SaveProxyBineAgRsHier.
+// Every connection carries a single phase (local peers vs other nodes).
+
+__device__ __forceinline__ void bineRsHierBarrier(int nthreads) {
+  if (nthreads == WARP_SIZE) __syncwarp();
+  else barrier_sync(1, nthreads);              // barrier 1 is never used by Primitives
+}
+
+// Half the threads send to sendPeer, the other half receive from recvPeer. Input = sendbuff,
+// Output = accum (partial sums). No Direct: a direct write would overwrite the peer's partials.
+template <typename T, typename RedOp, typename Proto, typename SendFn, typename RecvFn>
+__device__ __forceinline__ void bineRsHierSplit(int tid, int nthreads, ncclDevWorkColl* work,
+                                                int sendPeer, int recvPeer, void* accum,
+                                                SendFn sendFn, RecvFn recvFn) {
+  const int nSend = (nthreads / 2 / WARP_SIZE) * WARP_SIZE;
+  if (tid < nSend) {
+    int peers[1] = {sendPeer};
+    Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0> prims(
+        tid, nSend, nullptr, peers, work->sendbuff, accum, work->redOpArg,
+        0 * Proto::MaxGroupWidth, 0, 0, work);
+    sendFn(prims);
+  } else {
+    int peers[1] = {recvPeer};
+    Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0> prims(
+        tid - nSend, nthreads - nSend, peers, nullptr, work->sendbuff, accum, work->redOpArg,
+        1 * Proto::MaxGroupWidth, 0, 0, work);
+    recvFn(prims);
+  }
+}
+
+// fn(offset, n) for every op of block `blockRank` (its columns of this channel), in order.
+template <typename Fn>
+__device__ __forceinline__ void bineRsHierForBlock(int blockRank, ssize_t count, ssize_t gridOffset,
+                                                   ssize_t channelCount, ssize_t chunkCount, Fn fn) {
+  const ssize_t base = (ssize_t)blockRank * count + gridOffset;
+  for (ssize_t e = 0; e < channelCount; e += chunkCount)
+    fn(base + e, (int)min(chunkCount, channelCount - e));
+}
+
+// 1. intra-node, pairwise rounds (any protocol). toRecv (single node): my lane is my block alone,
+// reduced into recvbuff (accum == recvbuff) and finished here (postOp in the last round).
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void bineRsHierIntraRounds(int tid, int nthreads, ncclDevWorkColl* work,
+                                                      const ncclBineHier& h, ssize_t count,
+                                                      ssize_t gridOffset, ssize_t channelCount,
+                                                      ssize_t chunkCount, bool toRecv) {
+  const int L = h.nLocal, mine = h.localIdx, nNodes = 1 << h.S;
+  const int* myNode = h.rankOf + h.node * L;
+  void* accum = toRecv ? work->recvbuff : work->sendbuff;
+  for (int r = 1; r < L; ++r) {
+    const int to = (mine + r) % L, from = (mine - r + L) % L;
+    const bool first = (r == 1), post = toRecv && r == L - 1;
+    bineRsHierSplit<T, RedOp, Proto>(tid, nthreads, work, myNode[to], myNode[from], accum,
+      [&](auto& prims) {                          // lane `to`'s blocks of my input
+        for (int n = 0; n < nNodes; ++n)
+          bineRsHierForBlock(h.rankOf[n * L + to], count, gridOffset, channelCount, chunkCount,
+                             [&](ssize_t off, int k) { prims.send(off, k); });
+      },
+      [&](auto& prims) {                          // my lane's blocks, one more contribution
+        for (int n = 0; n < nNodes; ++n) {
+          const int b = h.rankOf[n * L + mine];
+          bineRsHierForBlock(b, count, gridOffset, channelCount, chunkCount,
+                             [&](ssize_t off, int k) {
+                               const ssize_t out = toRecv ? off - (ssize_t)b * count : off;
+                               if (first) prims.recvReduceCopy(off, out, k, post);
+                               else       prims.recvReduceCopyFromOutput(out, out, k, post);
+                             });
+        }
+      });
+    // no barrier between rounds: sends read only other lanes' raw input (never written), the
+    // receives are ordered within the receive group.
+  }
+}
+
+// 1. intra-node, SIMPLE, node-consecutive ranks: block (node n, local j) sits at
+// (rankOf[n*L] + j) * count, so one scatter (peerOffset = count, my own index skipped) sends
+// node n's chunk to every local peer, and one recvReduceCopy adds all of them to mine.
+template <typename T, typename RedOp>
+__device__ __forceinline__ void bineRsHierIntraScatter(int tid, int nthreads, ncclDevWorkColl* work,
+                                                       const ncclBineHier& h, ssize_t count,
+                                                       ssize_t gridOffset, ssize_t channelCount,
+                                                       ssize_t chunkCount, bool toRecv) {
+  using Proto = ProtoSimple<1, 1>;
+  const int L = h.nLocal, mine = h.localIdx, nNodes = 1 << h.S;
+  const int nSend = (nthreads / 2 / WARP_SIZE) * WARP_SIZE;
+  void* accum = toRecv ? work->recvbuff : work->sendbuff;
+  int peers[BINE_AR_MAX_FAN];
+  for (int i = 0; i < BINE_AR_MAX_FAN; ++i) peers[i] = h.localPeers[i];
+  if (tid < nSend) {
+    Primitives<T, RedOp, FanAsymmetric<0, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0> prims(
+        tid, nSend, nullptr, peers, work->sendbuff, accum, work->redOpArg,
+        0 * Proto::MaxGroupWidth, 0, 0, work);
+    for (int n = 0; n < nNodes; ++n)
+      bineRsHierForBlock(h.rankOf[n * L], count, gridOffset, channelCount, chunkCount,
+                         [&](ssize_t off, int k) {
+                           // local index j's block at off + j * count; totalElem only clips
+                           prims.scatter(off, (ssize_t)L * count, k, count, mine, mine);
+                         });
+  } else {
+    Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 0>, /*Direct=*/0, Proto, 0> prims(
+        tid - nSend, nthreads - nSend, peers, nullptr, work->sendbuff, accum, work->redOpArg,
+        1 * Proto::MaxGroupWidth, 0, 0, work);
+    for (int n = 0; n < nNodes; ++n) {
+      const int b = h.rankOf[n * L + mine];
+      bineRsHierForBlock(b, count, gridOffset, channelCount, chunkCount,
+                         [&](ssize_t off, int k) {
+                           prims.recvReduceCopy(off, toRecv ? off - (ssize_t)b * count : off, k,
+                                                /*postOp=*/toRecv);
+                         });
+    }
+  }
+}
+
+// scatter exists only in prims_simple.h: pick the implementation at compile time.
+template <typename T, typename RedOp, typename Proto, int ProtoId = Proto::Id>
+struct BineRsHierIntra {
+  __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work,
+                                             const ncclBineHier& h, ssize_t count,
+                                             ssize_t gridOffset, ssize_t channelCount,
+                                             ssize_t chunkCount, bool toRecv) {
+    bineRsHierIntraRounds<T, RedOp, Proto>(tid, nthreads, work, h, count, gridOffset,
+                                           channelCount, chunkCount, toRecv);
+  }
+};
+template <typename T, typename RedOp, typename Proto>
+struct BineRsHierIntra<T, RedOp, Proto, NCCL_PROTO_SIMPLE> {
+  __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work,
+                                             const ncclBineHier& h, ssize_t count,
+                                             ssize_t gridOffset, ssize_t channelCount,
+                                             ssize_t chunkCount, bool toRecv) {
+    if (h.ok & BINE_HIER_CONSEC)
+      bineRsHierIntraScatter<T, RedOp>(tid, nthreads, work, h, count, gridOffset, channelCount,
+                                       chunkCount, toRecv);
+    else
+      bineRsHierIntraRounds<T, RedOp, Proto>(tid, nthreads, work, h, count, gridOffset,
+                                             channelCount, chunkCount, toRecv);
+  }
+};
+
+// 2. inter-node, butterfly, distance halving. Kernel step s (S-1 .. 0): I keep node positions
+// [mine, mine + 2^s) and add the step-s partner's partials of them, it gets mine of the other
+// half of the 2^(s+1) group. After step 0 position x (posRank[x] == my rank) is complete, in
+// sendbuff. fromOutput: phase 1 already left the lane's partials in sendbuff.
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void bineRsHierButterfly(int tid, int nthreads, ncclDevWorkColl* work,
+                                                    const ncclBineHier& h, ssize_t count,
+                                                    ssize_t gridOffset, ssize_t channelCount,
+                                                    ssize_t chunkCount, bool fromOutput) {
+  const int x = h.x;
+  for (int s = h.S - 1; s >= 0; --s) {
+    const int span = 1 << s;
+    const int mine = (x >> s) << s, other = mine ^ span;
+    const bool first = !fromOutput && s == h.S - 1;   // own input not read yet
+    const bool post = (s == 0);
+    bineRsHierSplit<T, RedOp, Proto>(tid, nthreads, work, h.partner[s], h.partner[s],
+                                     work->sendbuff,
+      [&](auto& prims) {
+        for (int p = other; p < other + span; ++p)
+          bineRsHierForBlock(h.posRank[p], count, gridOffset, channelCount, chunkCount,
+                             [&](ssize_t off, int n) {
+                               if (first) prims.send(off, n);
+                               else       prims.sendFromOutput(off, n);
+                             });
+      },
+      [&](auto& prims) {
+        for (int p = mine; p < mine + span; ++p)
+          bineRsHierForBlock(h.posRank[p], count, gridOffset, channelCount, chunkCount,
+                             [&](ssize_t off, int n) {
+                               if (first) prims.recvReduceCopy(off, off, n, post);
+                               else       prims.recvReduceCopyFromOutput(off, off, n, post);
+                             });
+      });
+    bineRsHierBarrier(nthreads);                  // step s-1 sends what step s reduced
+  }
+}
+
+// 2. inter-node, pipelined tree, node ids mapped to the lane's ranks (nodeRank). Same schedule as
+// the flat runBineTree above: every non-root sends all nNodes blocks up (global preorder, its
+// subtree's sum), the root completes them and sends each child its subtree's blocks, every
+// non-root keeps its own and relays the rest. Returns true on the root, whose block is completed
+// in sendbuff; a non-root receives its block straight into recvbuff.
+// The up path only reads sendbuff; a chunk of my block comes down only after it went up, so in
+// place (recvbuff inside sendbuff) it is read before it is overwritten.
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ bool bineRsHierTree(int tid, int nthreads, ncclDevWorkColl* work,
+                                               const ncclBineHier& h, ssize_t count,
+                                               ssize_t gridOffset, ssize_t channelCount,
+                                               ssize_t chunkCount, bool fromOutput) {
+  const int nNodes = 1 << h.S;
+  const int root = ncclBineHierTreeRoot(h, ncclShmem.channelId);
+  int childNode[BINE_AR_MAX_FAN], nChildren, parentNode;
+  ncclBineHierTreeNodes(h, ncclShmem.channelId, childNode, &nChildren, &parentNode);
+  int children[BINE_AR_MAX_FAN];
+  for (int i = 0; i < BINE_AR_MAX_FAN; ++i) children[i] = i < nChildren ? h.nodeRank[childNode[i]] : -1;
+  const int parent = parentNode >= 0 ? h.nodeRank[parentNode] : -1;
+  auto blk = [&](int node) { return (ssize_t)h.nodeRank[node] * count + gridOffset; };
+
+  if (parent < 0) {                               // root: fused reduce + scatter
+    for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+      const int n = (int)min(chunkCount, channelCount - e);
+      {                                           // my block, completed in place
+        Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 0>, /*Direct=*/0, Proto, 0>
+            prims(tid, nthreads, children, nullptr, work->sendbuff, work->sendbuff,
+                  work->redOpArg, 0, 0, 0, work);
+        const ssize_t off = blk(h.node) + e;
+        if (fromOutput) prims.recvReduceCopyFromOutput(off, off, n, /*postOp=*/true);
+        else            prims.recvReduceCopy(off, off, n, /*postOp=*/true);
+      }
+      for (int i = 0; i < nChildren; ++i) {       // child i's subtree, completed and sent to it
+        Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 1>, /*Direct=*/0, Proto, 0>
+            prims(tid, nthreads, children, &children[i], work->sendbuff, work->sendbuff,
+                  work->redOpArg, 0, 0, 0, work);
+        ncclBinePreorder it;
+        it.init(h.treeSend, h.treeRecv, nNodes, h.S, root, childNode[i]);
+        int b;
+        while (it.next(&b)) {
+          if (fromOutput) prims.recvReduceSendFromOutput(blk(b) + e, n, /*postOp=*/true);
+          else            prims.recvReduceSend(blk(b) + e, n, /*postOp=*/true);
+        }
+      }
+    }
+    return true;
+  }
+
+  int nthreadsSplit;                              // same split as runBineTree
+  if (Proto::Id == NCCL_PROTO_SIMPLE) {
+    nthreadsSplit = nthreads / 2;
+    if (nthreadsSplit >= 256) nthreadsSplit += 64;
+  } else {
+    nthreadsSplit = (nthreads * 7 / (10 * WARP_SIZE)) * WARP_SIZE;
+  }
+
+  if (tid < nthreadsSplit) {                      // reduce up: all blocks, global preorder
+    Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 1>, /*Direct=*/0, Proto, 0>
+        prims(tid, nthreadsSplit, children, &parent, work->sendbuff, work->sendbuff,
+              work->redOpArg, 0 * Proto::MaxGroupWidth, 0, 0, work);
+    for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+      const int n = (int)min(chunkCount, channelCount - e);
+      ncclBinePreorder it;
+      it.init(h.treeSend, h.treeRecv, nNodes, h.S, root, root);
+      int b;
+      while (it.next(&b)) {
+        const ssize_t off = blk(b) + e;
+        if (nChildren == 0) {
+          if (fromOutput) prims.sendFromOutput(off, n);
+          else            prims.send(off, n);
+        } else {
+          if (fromOutput) prims.recvReduceSendFromOutput(off, n);
+          else            prims.recvReduceSend(off, n);
+        }
+      }
+    }
+  } else {                                        // scatter down: my block, then the children's
+    const int t = tid - nthreadsSplit, nt = nthreads - nthreadsSplit;
+    int cCount[BINE_AR_MAX_FAN];
+    for (int i = 0; i < BINE_AR_MAX_FAN; ++i)
+      cCount[i] = i < nChildren ? ncclBineTreeSubtreeSize(h.treeRecv, nNodes, h.S, root, childNode[i]) : 0;
+    for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+      const int n = (int)min(chunkCount, channelCount - e);
+      {
+        Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0>
+            prims(t, nt, &parent, nullptr, work->sendbuff, work->recvbuff, work->redOpArg,
+                  1 * Proto::MaxGroupWidth, 0, 0, work);
+        prims.recv(gridOffset + e, n);            // my final block -> recvbuff
+      }
+      for (int i = 0; i < nChildren; ++i) {
+        Primitives<T, RedOp, FanAsymmetric<1, 1>, /*Direct=*/0, Proto, 0>
+            prims(t, nt, &parent, &children[i], work->sendbuff, work->recvbuff, work->redOpArg,
+                  1 * Proto::MaxGroupWidth, 0, 0, work);
+        for (int k = 0; k < cCount[i]; ++k) prims.recvSend(n);   // pure relay
+      }
+    }
+  }
+  return false;
+}
+
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runBineRsHier(int tid, int nthreads, ncclDevWorkColl* work) {
+  const ncclBine* bine = &ncclShmem.channel.bine;
+  const ncclBineHier& h = *bine->hier;          // device memory, same for every channel
+  const int rank = ncclShmem.comm.rank;
+
+  ssize_t count, gridOffset, channelCount, chunkCount;
+  ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), &count, &gridOffset,
+                  &channelCount, &chunkCount);
+  if (channelCount == 0) return;                 // the proxy registers nothing either
+
+  const bool intra = h.nLocal > 1;
+  // 1. intra-node reduce-scatter (single node: straight into recvbuff, done)
+  if (intra) {
+    BineRsHierIntra<T, RedOp, Proto>::run(tid, nthreads, work, h, count, gridOffset,
+                                          channelCount, chunkCount, /*toRecv=*/h.S == 0);
+    if (h.S == 0) return;
+    bineRsHierBarrier(nthreads);                 // phase 2 sends what phase 1 reduced
+  }
+  // 2. inter-node lane reduce-scatter
+  bool finalInSend;
+  if (bine->bufferManagement == PERMUTATION) {
+    finalInSend = bineRsHierTree<T, RedOp, Proto>(tid, nthreads, work, h, count, gridOffset,
+                                                  channelCount, chunkCount, /*fromOutput=*/intra);
+    if (finalInSend) bineRsHierBarrier(nthreads);
+  } else {
+    bineRsHierButterfly<T, RedOp, Proto>(tid, nthreads, work, h, count, gridOffset, channelCount,
+                                         chunkCount, /*fromOutput=*/intra);
+    finalInSend = true;                          // ends with a barrier
+  }
+  // 3. my completed block -> recvbuff (in place it is already there)
+  const T* src = (const T*)work->sendbuff + (ssize_t)rank * count + gridOffset;
+  T* dst = (T*)work->recvbuff + gridOffset;
+  if (finalInSend && src != dst)
+    for (ssize_t e = tid; e < channelCount; e += nthreads) dst[e] = src[e];
+}
 }
 
 template<typename T, typename RedOp>
@@ -1144,6 +1487,9 @@ __device__ __forceinline__ void runBineReduceScatter(int tid, int nthreads, nccl
                         bine->nDoublingSteps, bine->hierOk)) {
   case BINE_KERNEL_TREE:
     runBineTree<T, RedOp, Proto>(tid, nthreads, work);
+    break;
+  case BINE_KERNEL_RS_HIER:
+    runBineRsHier<T, RedOp, Proto>(tid, nthreads, work);
     break;
   case BINE_KERNEL_BUTTERFLY:
     switch (bine->bufferManagement) {

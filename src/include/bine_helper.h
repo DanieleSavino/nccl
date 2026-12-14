@@ -55,7 +55,15 @@ static inline ncclResult_t ncclBineBufferManagementFromString(const char* str, n
 //             reduce up + broadcast down), intra-node allgather. The "full-lane" decomposition of
 //             Traff & Hunold, arXiv:1910.13373. Needs the same number of GPUs on every node and a
 //             power-of-two node count (PERMUTATION: at most 2^BINE_AR_MAX_FAN nodes).
-//             Elsewhere: BUTTERFLY.
+//             AllGather, same decomposition (Traff & Hunold, Listing 5): inter-node allgather of
+//             my block among the GPUs with my local index (SEND / BLOCK_BY_BLOCK: Bine butterfly
+//             over the nodes, PERMUTATION: pipelined Bine tree, gather up + broadcast down), then
+//             intra-node allgather of the nNodes blocks of every lane. Same requirements.
+//             ReduceScatter, the dual: intra-node reduce-scatter (local GPU j gets the node sum of
+//             lane j's nNodes blocks), then inter-node reduce-scatter inside the lane (SEND /
+//             BLOCK_BY_BLOCK: Bine butterfly over the nodes, distance halving, PERMUTATION:
+//             pipelined Bine tree, reduce up + scatter down). Same requirements; partial sums are
+//             kept in sendbuff, like the other RS kernels.
 typedef enum {
   TREE,
   BUTTERFLY,
@@ -100,6 +108,10 @@ static inline ncclResult_t ncclBineVariantFromString(const char* str, ncclBineVa
 // ok flags (also ncclBine::hierOk, the bineKernelFor argument):
 #define BINE_HIER_OK       1   // uniform GPUs per node, power-of-two node count, fan fits
 #define BINE_HIER_TREE_OK  2   // also S <= BINE_AR_MAX_FAN: the node-level tree fits one fan
+#define BINE_HIER_CONSEC   4   // every node's ranks are consecutive in local-index order
+                               // (rankOf[n*nLocal + j] == rankOf[n*nLocal] + j): the AllGather
+                               // (ReduceScatter) intra-node phase can gather from (scatter to)
+                               // all local peers with one op
 struct ncclBineHier {
   int ok;                             // BINE_HIER_* flags, 0 = HIER unavailable
   int nLocal;                         // GPUs per node
@@ -114,6 +126,11 @@ struct ncclBineHier {
   const int* treeSend;                // halving tree over the nodes, root-0 basis [nNodes * S]
   const int* treeRecv;                //                                          [nNodes * S]
   const int* nodeRank;                // node -> global rank with my local index  [nNodes]
+  // AllGather / ReduceScatter (BINE_KERNEL_AG_HIER / RS_HIER). Same memory rules as above.
+  const int* posRank;                 // node-butterfly position -> global rank with my local
+                                      // index (S > 0 only)                        [nNodes]
+  const int* rankOf;                  // global rank of local index j on node n, at
+                                      // n * nLocal + j (whenever ok)              [nNodes * nLocal]
 };
 
 // Schedule tables, one set per communicator (identical for every channel). The communicator
@@ -161,6 +178,8 @@ typedef enum {
   BINE_KERNEL_PAT,        // AG: PAT-scheduler butterfly (SIMPLE); buffer management picks the algo
   BINE_KERNEL_AR_RD,      // AR: recursive doubling, whole vector per step (BLOCK_BY_BLOCK)
   BINE_KERNEL_AR_HIER,    // AR: intra RS + inter-node Bine allreduce + intra AG (HIER)
+  BINE_KERNEL_AG_HIER,    // AG: inter-node Bine allgather per lane + intra-node allgather (HIER)
+  BINE_KERNEL_RS_HIER,    // RS: intra-node reduce-scatter + inter-node Bine RS per lane (HIER)
 } ncclBineKernel_t;
 
 static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
@@ -170,7 +189,9 @@ static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
     case BINE_KERNEL_BUTTERFLY: return "BUTTERFLY";
     case BINE_KERNEL_PAT:       return "PAT";
     case BINE_KERNEL_AR_RD:     return "RECURSIVE_DOUBLING";
-    case BINE_KERNEL_AR_HIER:   return "HIERARCHICAL";
+    case BINE_KERNEL_AR_HIER:
+    case BINE_KERNEL_AG_HIER:
+    case BINE_KERNEL_RS_HIER:   return "HIERARCHICAL";
     default:                    return "NONE";
   }
 }
@@ -200,6 +221,14 @@ BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
   case ncclFuncAllGather:
   case ncclFuncReduceScatter:
     if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
+    if (var == HIER) {   // inter-node: butterfly or tree, as AR
+      const ncclBineKernel_t hk =
+          coll == ncclFuncAllGather ? BINE_KERNEL_AG_HIER : BINE_KERNEL_RS_HIER;
+      if (!(hierOk & BINE_HIER_OK)) return BINE_KERNEL_NONE;
+      if (bm == SEND || bm == BLOCK_BY_BLOCK) return hk;
+      if (bm == PERMUTATION && (hierOk & BINE_HIER_TREE_OK)) return hk;
+      return BINE_KERNEL_NONE;
+    }
     if (var == PAT && coll == ncclFuncAllGather && simple) return BINE_KERNEL_PAT;
     return BINE_KERNEL_BUTTERFLY;
   default:
@@ -340,15 +369,39 @@ ncclBineArTreeNeighbors(SendTab bineSend, RecvTab bineRecv, int nRanks, int nSte
 // nLocal lanes of a channel do not all put their root (most children, most reduction work) on
 // the same node. Every member of a lane has the same localIdx, so they agree on the root.
 // h.S > 0. children[] is -1 padded.
+__host__ __device__ static inline int ncclBineHierTreeRoot(const struct ncclBineHier& h,
+                                                           int channelId) {
+  return ncclBineArRoot(channelId + h.localIdx, 1 << h.S);
+}
+// Same tree, node ids instead of global ranks (AllGather: the subtree preorder walks nodes).
+__host__ __device__ static inline void
+ncclBineHierTreeNodes(const struct ncclBineHier& h, int channelId, int* children, int* nChildren,
+                      int* parent) {
+  ncclBineArTreeNeighbors(h.treeSend, h.treeRecv, 1 << h.S, h.S, ncclBineHierTreeRoot(h, channelId),
+                          h.node, children, nChildren, parent);
+}
 __host__ __device__ static inline void
 ncclBineHierTreeNeighbors(const struct ncclBineHier& h, int channelId, int* children,
                           int* nChildren, int* parent) {
-  const int nNodes = 1 << h.S;
-  const int root = ncclBineArRoot(channelId + h.localIdx, nNodes);
-  ncclBineArTreeNeighbors(h.treeSend, h.treeRecv, nNodes, h.S, root, h.node, children, nChildren,
-                          parent);
+  ncclBineHierTreeNodes(h, channelId, children, nChildren, parent);
   for (int i = 0; i < *nChildren; ++i) children[i] = h.nodeRank[children[i]];
   if (*parent >= 0) *parent = h.nodeRank[*parent];
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical AllGather / ReduceScatter (BINE_KERNEL_AG_HIER / BINE_KERNEL_RS_HIER)
+// ---------------------------------------------------------------------------
+// Slice mode only: every channel moves columns [gridOffset, gridOffset + channelCount) of every
+// block, each block in bineAgHierChunks ops of <= chunkCount elements. Per connection:
+//   intra-node: nNodes * chunks ops per local peer and direction (AG: my lane's blocks out, the
+//               peer's lane in; RS: the peer's lane out, my lane in);
+//   inter-node, butterfly: 2^s * chunks ops to and from the kernel-step-s partner;
+//   inter-node, tree: AG: a child sends its subtree's blocks up and gets all nNodes blocks down;
+//               RS: a child sends all nNodes blocks up and gets its subtree's blocks down.
+BINE_HD int64_t bineAgHierChunks(int64_t channelCount, int64_t chunkCount) {
+  if (channelCount <= 0) return 0;
+  const int64_t c = chunkCount > 0 ? chunkCount : 1;
+  return (channelCount + c - 1) / c;
 }
 
 #endif // BINE_HELPER_H_

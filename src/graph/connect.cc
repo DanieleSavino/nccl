@@ -324,6 +324,14 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
       hi->node = node;
       for (int i = 0; i < L - 1; ++i)
         hi->localPeers[i] = comm->nodeRanks[node].localRankToRank[i < li ? i : i + 1];
+      int* ro = ncclMemoryStackAlloc<int>(&comm->memPermanent, (size_t)nNodes * L);
+      bool consec = true;
+      for (int n = 0; n < nNodes; ++n)
+        for (int j = 0; j < L; ++j) {
+          ro[n * L + j] = comm->nodeRanks[n].localRankToRank[j];
+          consec = consec && ro[n * L + j] == ro[n * L] + j;
+        }
+      hi->rankOf = ro;
       if (hS > 0) {
         int* np = ncclMemoryStackAlloc<int>(&comm->memPermanent, (size_t)nNodes * hS);
         int* ni = ncclMemoryStackAlloc<int>(&comm->memPermanent, nNodes);
@@ -340,8 +348,12 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
         hi->treeSend = ts;
         hi->treeRecv = tr;
         hi->nodeRank = nr;
+        int* pr = ncclMemoryStackAlloc<int>(&comm->memPermanent, nNodes);
+        for (int p = 0; p < nNodes; ++p) pr[p] = nr[bineSendOrder(no, p, hS)];
+        hi->posRank = pr;
       }
-      hi->ok = BINE_HIER_OK | (hS <= BINE_AR_MAX_FAN ? BINE_HIER_TREE_OK : 0);
+      hi->ok = BINE_HIER_OK | (hS <= BINE_AR_MAX_FAN ? BINE_HIER_TREE_OK : 0) |
+               (consec ? BINE_HIER_CONSEC : 0);
     }
     if (variant == HIER && !hi->ok)
       INFO(NCCL_INIT, "Bine: HIER unavailable (%d nodes, %d local ranks on this node): needs the same "
@@ -350,17 +362,23 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
     else if (variant == HIER && bufMgmt == PERMUTATION && !(hi->ok & BINE_HIER_TREE_OK))
       INFO(NCCL_INIT, "Bine: HIER tree (PERMUTATION) unavailable: %d nodes, at most %d supported",
            nNodes, 1 << BINE_AR_MAX_FAN);
+    else if (variant == HIER && !(hi->ok & BINE_HIER_CONSEC))
+      INFO(NCCL_INIT, "Bine: HIER AllGather / ReduceScatter: ranks are not consecutive per node, "
+           "the intra-node phase uses pairwise rounds instead of SIMPLE gather / scatter");
   }
   // Device copy: same layout, the node-level tables in device memory.
   struct ncclBineHier dh = *hi;
-  if (hi->S > 0) {
+  if (hi->ok) {
     const int nNodes = 1 << hi->S;
     struct { const int** dev; const int* host; size_t n; } htbl[] = {
       { &dh.treeSend, hi->treeSend, (size_t)nNodes * hi->S },
       { &dh.treeRecv, hi->treeRecv, (size_t)nNodes * hi->S },
       { &dh.nodeRank, hi->nodeRank, (size_t)nNodes },
+      { &dh.posRank,  hi->posRank,  (size_t)nNodes },
+      { &dh.rankOf,   hi->rankOf,   (size_t)nNodes * hi->nLocal },
     };
     for (auto& t : htbl) {
+      if (t.host == nullptr) continue;            // S == 0: no node-level tables
       int* dp = nullptr;
       NCCLCHECK(ncclCudaCalloc(&dp, t.n, comm->memManager));
       ncclCommPushCudaFree(comm, dp);
