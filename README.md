@@ -39,12 +39,45 @@ The full list of environment variables, with the values, defaults and which coll
 
 Where the code is (all under `src/`): `device/{all_reduce,all_gather,reduce_scatter,broadcast,reduce}.h` and `device/bine_hier_intra.h`, `device/bine_wave.h` for the kernels; `include/bine_helper.h` and `include/bine_host.h` for the schedules and the kernel selection; `graph/connect.cc` for setup and the environment variables; `transport/generic.cc` for the peers each rank connects to; `proxy.cc` for the matching proxy operations (their counts must equal what the kernels do); `enqueue.cc` for launch.
 
-## How well it works (Leonardo, up to 128 GPUs, nccl-tests)
+## Results (Leonardo, 4 A100 + 4 IB NICs per node, nccl-tests)
 
-Summaries only; details, caveats and plots are in the parent repository (`tuning/REPORT.md`, `plots/bine_tuning/`).
-- Bine is strong in SIMPLE and in the middle message sizes. Over NCCL's best (Ring or Tree), Broadcast is about 1.2x to 2.5x faster and Reduce about 1.6x to 3.5x faster from roughly 256 KB to 16 MB on two or more nodes.
-- NCCL's Ring is still faster for small messages (up to about 16 KB, mostly in LL) and for the largest ones (64 MB and up), where the NICs limit the Bine tree.
-- AllReduce, AllGather and ReduceScatter results are in the report; all collectives pass `nccl-tests -c 1` for the tested rank counts and sizes.
+Time of Bine divided by the best of NCCL's Ring / Tree, best of LL and SIMPLE (below 1: Bine faster). Single runs; differences under about 20-40% between lines are not reliable, and 128-rank values vary by up to 2x between runs.
+
+| Collective | Ranks | 64 KB | 4 MB | 64 MB |
+|---|---|---|---|---|
+| AllReduce | 8 | 1.32 | 0.98 | 1.47 |
+| AllReduce | 32 | 1.11 | 0.77 | 1.06 |
+| AllReduce | 64 | 1.05 | 0.74 | 1.38 |
+| AllReduce | 128 | 0.41 | 0.82 | 1.25 |
+| AllGather | 32 | 0.87 | 0.80 | 1.02 |
+| AllGather | 64 | 0.83 | 1.15 | 1.33 |
+| ReduceScatter | 32 | 0.25 | 0.83 | 1.39 |
+| ReduceScatter | 64 | 0.65 | 1.16 | 1.07 |
+
+Broadcast and Reduce (time in us, 32 GPUs, Bine default vs NCCL's best; `NCCL_ALLGATHERV_ENABLE=0`):
+
+| Size | Broadcast Bine / NCCL | Reduce Bine / NCCL |
+|---|---|---|
+| 1 KB | 21 / 12 | 21 / 12 |
+| 256 KB | 43 / 109 | 32 / 112 |
+| 1 MB | 99 / 158 | 72 / 164 |
+| 4 MB | 268 / 333 | 183 / 334 |
+| 64 MB | 4125 / 2867 | 3050 / 2652 |
+| 256 MB | 16623 / 7117 | 15970 / 6799 |
+
+**Crossovers**
+- Bine wins from about 256 KB to 16 MB at 2 or more nodes (Broadcast 1.2x-2.5x, Reduce 1.6x-3.5x faster than NCCL); for AllReduce / AllGather / ReduceScatter the win is at 32 or more ranks around 64 KB to 4 MB.
+- NCCL's Ring is faster below about 16 KB (LL latency) and at 64 MB and above, where the NICs limit Bine; on one node Ring wins at every size for Broadcast / Reduce and by 1.2-2x in LL for the others.
+- Broadcast / Reduce switch from the flat tree to the multi-lane kernel at 1 MB (SIMPLE), 128 KB (LL Broadcast) and 512 KB (LL Reduce).
+- Broadcast / Reduce multi-lane vs flat: SIMPLE multi-lane is better from about 1 MB, flat is about 20% better at 256 KB.
+
+**Best configurations**
+- Defaults are the best found: HIER + SEND on several multi-GPU nodes; butterfly BLOCK_BY_BLOCK with per-channel rotation on one 4-GPU node.
+- Protocol: LL below about 1 MB, SIMPLE above. Never LL128 across nodes.
+- Local NIC (`NCCL_BINE_LOCAL_NIC` auto) is required for LL: forcing it off makes LL 3x-10x slower.
+- 32 channels for multi-lane SIMPLE Broadcast / Reduce at large sizes (automatic with `NCCL_ALGO=BINE`): Reduce 64 MB at 2 nodes 1322 to 966 us. In LL they were worse at 4 or more nodes, so LL does not use them.
+- `NCCL_BUFFSIZE=16M` on top helps large Reduce further (256 MB at 16 GPUs 11.1 to 6.0 ms, equal to Ring) but it is NCCL-wide and slows Ring, so it is a per-run setting.
+- LL wavefront pipelining (`NCCL_BINE_PIPELINE`, on by default) makes the flat butterflies up to 27% faster in LL.
 
 ## Build and use
 
