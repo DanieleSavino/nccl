@@ -205,6 +205,8 @@ struct ncclBine {
   int* dhlvPartners;
   int* index;
   int* order;
+  int pipeline;               // LL wavefront kernels, bit mask (NCCL_BINE_PIPELINE, device/bine_wave.h)
+  int rotated;                // partners / index / order are this channel's relabelled copy
   ncclBineBufferManagement_t bufferManagement;
   ncclBineVariant_t variant;
   int hierOk;                 // ncclBineHier::ok, BINE_HIER_* flags (read by the dispatch)

@@ -14,6 +14,7 @@
 #include "topo.h"
 #include "bine.h"
 #include "bine_helper.h"
+#include "param.h"
 #include "device/bine_utils.h"
 #include <vector>
 #include <sstream>
@@ -352,8 +353,26 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
         for (int p = 0; p < nNodes; ++p) pr[p] = nr[bineSendOrder(no, p, hS)];
         hi->posRank = pr;
       }
+      // NCCL_BINE_ROOTED: Broadcast / Reduce run the multi-lane kernels when the variant is HIER.
+      // Same on every rank.
+      const char* rootedEnv = ncclGetEnv("NCCL_BINE_ROOTED");
+      // unset / AUTO: multi-lane above a size (BINE_ROOTED_HIER_MIN_*), HIER: always, FLAT: never.
+      if (rootedEnv && strcmp(rootedEnv, "AUTO") && strcmp(rootedEnv, "FLAT") && strcmp(rootedEnv, "HIER"))
+        WARN("NCCL_BINE_ROOTED=%s unknown (AUTO, FLAT, HIER): using AUTO", rootedEnv);
+      const bool rooted = rootedEnv == nullptr || strcmp(rootedEnv, "FLAT") != 0;
+      const bool rootedForce = rootedEnv != nullptr && strcmp(rootedEnv, "HIER") == 0;
+      // NCCL_BINE_ROOTED_MIN=<bytes>: AUTO switches to multi-lane from this call size (power of
+      // two, rounded down) for every protocol instead of the built-in per-protocol sizes.
+      int minShift = 0;
+      if ((str = ncclGetEnv("NCCL_BINE_ROOTED_MIN")) != nullptr) {
+        long long v = atoll(str);
+        while (v > 1 && minShift < 62) { v >>= 1; minShift++; }
+        if (minShift == 0) minShift = 1;
+      }
       hi->ok = BINE_HIER_OK | (hS <= BINE_AR_MAX_FAN ? BINE_HIER_TREE_OK : 0) |
-               (consec ? BINE_HIER_CONSEC : 0);
+               (consec ? BINE_HIER_CONSEC : 0) | (rooted ? BINE_HIER_ROOTED : 0) | (rootedForce ? BINE_HIER_ROOTED_FORCE : 0) |
+               (minShift << BINE_HIER_ROOTED_MIN_SHIFT) |
+               ((L - 1) + hS <= BINE_RD_MAX_RECV ? BINE_HIER_RD_FAN : 0);
     }
     if (variant == HIER && !hi->ok)
       INFO(NCCL_INIT, "Bine: HIER unavailable (%d nodes, %d local ranks on this node): needs the same "
@@ -365,6 +384,28 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
     else if (variant == HIER && !(hi->ok & BINE_HIER_CONSEC))
       INFO(NCCL_INIT, "Bine: HIER AllGather / ReduceScatter: ranks are not consecutive per node, "
            "the intra-node phase uses pairwise rounds instead of SIMPLE gather / scatter");
+  }
+  // NCCL_BINE_ROTATE (default 1): on one node with 4 GPUs, channel c runs the butterfly on a
+  // relabelling of the ranks (class c % 3: ranks 1, 2, 3 rotated). Same Bine butterfly, but in
+  // every step the three classes pair the GPUs in the three possible ways, so all NVLink
+  // connections of a GPU carry data instead of one. Butterfly tables only (partners, index,
+  // order); DOUBLE_SEND relies on the natural labels and keeps them.
+  int rotate = 1;
+  if ((str = ncclGetEnv("NCCL_BINE_ROTATE")) != nullptr) rotate = atoi(str) != 0;
+  // Default (neither NCCL_BINE_VARIANT nor NCCL_BINE_BUFFER_MANAGEMENT set): on several nodes
+  // with several GPUs each, HIER + SEND, the fastest Bine combination for AllReduce, AllGather and
+  // ReduceScatter on 2 - 16 nodes; else TREE. The same on every rank (depends on the layout only).
+  if (ncclGetEnv("NCCL_BINE_VARIANT") == nullptr && ncclGetEnv("NCCL_BINE_BUFFER_MANAGEMENT") == nullptr &&
+      (hi->ok & BINE_HIER_OK) && comm->nNodes > 1 && comm->localRanks > 1) {
+    variant = HIER;
+    bufMgmt = SEND;
+  }
+  // Same, on one node with 4 GPUs: the relabelled butterfly (far faster than TREE there for
+  // AllGather and ReduceScatter).
+  if (ncclGetEnv("NCCL_BINE_VARIANT") == nullptr && ncclGetEnv("NCCL_BINE_BUFFER_MANAGEMENT") == nullptr &&
+      rotate && comm->nNodes == 1 && nRanks == 4) {
+    variant = BUTTERFLY;
+    bufMgmt = BLOCK_BY_BLOCK;
   }
   // Device copy: same layout, the node-level tables in device memory.
   struct ncclBineHier dh = *hi;
@@ -391,23 +432,77 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
   ncclCommPushCudaFree(comm, dHier);
   NCCLCHECK(ncclCudaMemcpy(dHier, &dh, 1));
 
+  // NCCL_BINE_PIPELINE: bit mask of the butterflies that overlap their steps in LL / LL128
+  // (1 AllReduce recursive doubling, 2 AllReduce butterfly, 4 AllGather, 8 ReduceScatter)
+  int pipeline = 15;
+  if ((str = ncclGetEnv("NCCL_BINE_PIPELINE")) != nullptr) pipeline = atoi(str);
+  // NCCL_BINE_FUSED (Broadcast flat tree): AUTO (default: fused in SIMPLE only), ON (fused in
+  // every protocol). Reduce is always fused (the step-by-step Reduce failed the data checks).
+  pipeline &= ~(16 | 32);
+  if ((str = ncclGetEnv("NCCL_BINE_FUSED")) != nullptr) {
+    if (!strcmp(str, "ON")) pipeline |= 32;
+    else if (strcmp(str, "AUTO")) WARN("NCCL_BINE_FUSED=%s unknown (AUTO, ON): using AUTO", str);
+  }
+
+  comm->bineRotate = rotate && comm->nNodes == 1 && nRanks == 4 && variant == BUTTERFLY &&
+                     bufMgmt != DOUBLE_SEND;
+  struct ncclBineTables dRot[2];
+  for (int cls = 1; cls <= 2 && comm->bineRotate; ++cls) {
+    struct ncclBineTables* hr = &comm->bineHostRot[cls - 1];
+    struct ncclBineTables* dr = &dRot[cls - 1];
+    *hr = *h;
+    *dr = *d;
+    hr->partners = ncclMemoryStackAlloc<int>(&comm->memPermanent, perStep);
+    hr->index    = ncclMemoryStackAlloc<int>(&comm->memPermanent, nRanks);
+    hr->order    = ncclMemoryStackAlloc<int>(&comm->memPermanent, nRanks);
+    auto label = [cls](int r) { return r == 0 ? 0 : 1 + (r - 1 + cls) % 3; };       // rank -> label
+    auto rankOf = [cls](int v) { return v == 0 ? 0 : 1 + (v - 1 + 3 - cls) % 3; };  // inverse
+    for (int r = 0; r < nRanks; ++r) {
+      for (int s = 0; s < S; ++s) {
+        const int p = h->partners[label(r) * S + s];
+        hr->partners[r * S + s] = p < 0 ? p : rankOf(p);
+      }
+      hr->index[r] = h->index[label(r)];
+      hr->order[r] = rankOf(h->order[r]);
+    }
+    struct { int** dev; int* host; size_t n; } rtbl[] = {
+      { &dr->partners, hr->partners, perStep },
+      { &dr->index, hr->index, (size_t)nRanks }, { &dr->order, hr->order, (size_t)nRanks },
+    };
+    for (auto& t : rtbl) {
+      NCCLCHECK(ncclCudaCalloc(t.dev, t.n, comm->memManager));
+      ncclCommPushCudaFree(comm, *t.dev);
+      NCCLCHECK(ncclCudaMemcpy(*t.dev, t.host, t.n));
+    }
+  }
+
   // ---- 3. channels ----
   for (int c = 0; c < MAXCHANNELS; ++c) {
     struct ncclBine* b = &comm->channels[c].bine;
     b->nSteps = b->nDoublingSteps = S;
     b->send = d->send;
     b->recv = d->recv;
-    b->partners = d->partners;
+    const int cls = comm->bineRotate ? c % 3 : 0;
+    const struct ncclBineTables* t = cls ? &dRot[cls - 1] : d;
+    b->partners = t->partners;
     b->dhlvPartners = d->dhlvPartners;
-    b->index = d->index;
-    b->order = d->order;
+    b->index = t->index;
+    b->order = t->order;
+    b->rotated = comm->bineRotate;
     b->bufferManagement = bufMgmt;
     b->variant = variant;
     b->hierOk = h->hier.ok;
+    b->pipeline = pipeline;
     b->hier = dHier;
   }
 
   const int r = comm->rank;
+  INFO(NCCL_INIT, "Bine: Broadcast/Reduce SIMPLE kernel for a 1 KB call: %s / %s, for a 1 GB call: %s / %s "
+       "(NCCL_BINE_ROOTED / _MIN / NCCL_BINE_FUSED)",
+       ncclBineKernelToString(bineKernelFor(ncclFuncBroadcast, variant, bufMgmt, NCCL_PROTO_SIMPLE, S, hi->ok, 1 << 10)),
+       ncclBineKernelToString(bineKernelFor(ncclFuncReduce, variant, bufMgmt, NCCL_PROTO_SIMPLE, S, hi->ok, 1 << 10)),
+       ncclBineKernelToString(bineKernelFor(ncclFuncBroadcast, variant, bufMgmt, NCCL_PROTO_SIMPLE, S, hi->ok, 1LL << 30)),
+       ncclBineKernelToString(bineKernelFor(ncclFuncReduce, variant, bufMgmt, NCCL_PROTO_SIMPLE, S, hi->ok, 1LL << 30)));
   INFO(NCCL_INIT, "Bine: nRanks %d steps %d variant %s bufferManagement %s rank %d index %d order %d",
        nRanks, S, ncclBineVariantToString(variant), ncclBineBufferManagementToString(bufMgmt),
        r, h->index[r], h->order[r]);
@@ -510,6 +605,18 @@ NCCL_PARAM(MaxNrings, "MAX_NRINGS", -2);
 // New naming
 NCCL_PARAM(MinNchannels, "MIN_NCHANNELS", -2);
 NCCL_PARAM(MaxNchannels, "MAX_NCHANNELS", -2);
+
+// With NCCL_ALGO=BINE the communicator is created with NCCL_BINE_MIN_NCHANNELS (default 32; 0 = no
+// raise) channels, unless the user set NCCL_MIN_NCHANNELS: the multi-lane Broadcast / Reduce in
+// SIMPLE use all of them at large sizes (see enqueue.cc), everything else the channel count NCCL
+// would have used. Only when Bine is the requested algorithm, so NCCL's own algorithms do not change.
+NCCL_PARAM(BineMinNchannels, "BINE_MIN_NCHANNELS", 32);
+static int bineMinNchannels() {
+  const char* a = ncclGetEnv("NCCL_ALGO");
+  if (a == nullptr || a[0] == '^' || strstr(a, "BINE") == nullptr) return 0;
+  if (ncclParamMinNrings() != -2 || ncclParamMinNchannels() != -2) return 0;
+  return (int)std::min<int64_t>(std::max<int64_t>(ncclParamBineMinNchannels(), 0), MAXCHANNELS);
+}
 
 int ncclMinNchannels() {
   int minNchannels = 0;
@@ -672,10 +779,12 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   if (comm->sharedRes->owner != comm) {
     /* child comm #channels cannot exceed top parent #channels. */
     nChannels = comm->nChannels = std::min(std::min(std::min(ncclMaxNchannels(), nChannels), comm->config.maxCTAs), comm->sharedRes->tpNChannels);
-    nChannels = comm->nChannels = copyChannels(comm, nChannels, std::min(std::max(ncclMinNchannels(), comm->config.minCTAs), comm->sharedRes->tpNChannels), ringPrev, ringNext);
+    comm->bineBaseChannels = std::max(nChannels, std::min(std::max(ncclMinNchannels(), comm->config.minCTAs), comm->sharedRes->tpNChannels));
+    nChannels = comm->nChannels = copyChannels(comm, nChannels, std::min(std::max(std::max(ncclMinNchannels(), bineMinNchannels()), comm->config.minCTAs), comm->sharedRes->tpNChannels), ringPrev, ringNext);
   } else {
     nChannels = comm->nChannels = std::min(std::min(ncclMaxNchannels(), nChannels), comm->config.maxCTAs);
-    nChannels = comm->nChannels = copyChannels(comm, nChannels, std::max(ncclMinNchannels(), comm->config.minCTAs), ringPrev, ringNext);
+    comm->bineBaseChannels = std::max(nChannels, std::max(ncclMinNchannels(), comm->config.minCTAs));
+    nChannels = comm->nChannels = copyChannels(comm, nChannels, std::max(std::max(ncclMinNchannels(), bineMinNchannels()), comm->config.minCTAs), ringPrev, ringNext);
   }
 
   comm->collChannels = comm->nChannels;

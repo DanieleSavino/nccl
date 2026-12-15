@@ -547,6 +547,14 @@ struct ncclComm {
   // bineHost.S == 0 means Bine is unavailable on this communicator.
   struct ncclBineTables bineHost;   // proxy, transport, enqueue
   struct ncclBineTables bineDev;    // kernels (through ncclDevChannel::bine)
+  // INFO: [HLC] NCCL_BINE_ROTATE: per-channel-class relabelled butterfly tables (class 0 is
+  // bineHost itself); see ncclBineInit and bineChanTables() in proxy.cc / transport.
+  struct ncclBineTables bineHostRot[2];
+  bool bineRotate;
+  int bineBaseChannels;   // channels NCCL would use without the Bine minimum (graph/connect.cc)
+  // INFO: [HLC] set while Bine connections are set up with NCCL_BINE_LOCAL_NIC: every GPU uses a
+  // NIC local to it instead of the per-channel NIC of the graph (see ncclTopoGetNetDev).
+  bool bineNicLocal;
 
   ncclNet_t* ncclNet;
   void* netContext;

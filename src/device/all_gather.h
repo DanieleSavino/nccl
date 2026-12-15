@@ -10,6 +10,7 @@
 #include "bine.h"
 #include "bine_ag.h"
 #include "primitives.h"
+#include "bine_wave.h"
 #include <cstdio>
 
 namespace {
@@ -270,6 +271,8 @@ __device__ __forceinline__ BinePart binePartition(ncclDevWorkColl *work,
                                                   int nRanks,
                                                   bool allowPosPartition) {
   BinePart P;
+  // Relabelled channels map positions to different blocks: they cannot split the positions.
+  allowPosPartition = allowPosPartition && !ncclShmem.channel.bine.rotated;
   ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), &P.count,
                   &P.gridOffset, &P.channelCount, &P.chunkCount);
   P.ownLo = 0;
@@ -351,6 +354,34 @@ __device__ __forceinline__ void bineSendRecvSplit(
   }
 }
 
+// Runs the butterfly steps: step(j, P, xfer), with xfer as in bineWave (bine_wave.h).
+// One step at a time over the whole slice, or (LL, NCCL_BINE_PIPELINE) as a wavefront over its
+// chunks. The wave needs a sliced channel (channelCount < count): then every step's ops for
+// chunk k touch the same columns. A contiguous (whole-block) run is cut differently per step.
+template <typename T, typename RedOp, typename Proto, typename StepFn>
+__device__ __forceinline__ void bineAgSteps(int tid, int nthreads, ncclDevWorkColl *work,
+                                            int nSteps, const BinePart &P, StepFn step) {
+  const int64_t nChunks = (P.channelCount + P.chunkCount - 1) / P.chunkCount;
+  if (P.channelCount != P.count && bineWaveOn<Proto>(BINE_PIPE_AG, nSteps, nChunks)) {
+    bineWave<T, RedOp, Proto, /*Direct=*/1>(tid, nthreads, work, nSteps, nChunks,
+        [&](int j, int64_t k, auto xfer) {
+          BinePart Pk = P;
+          Pk.gridOffset = P.gridOffset + k * P.chunkCount;
+          Pk.channelCount = min(P.chunkCount, P.channelCount - k * P.chunkCount);
+          step(j, Pk, xfer);
+        });
+    return;
+  }
+  for (int j = 0; j < nSteps; ++j) {
+    step(j, P, [&](int sendPeer, int recvPeer, bool doSend, bool doRecv, const T *sIn, T *sOut,
+                   const T *rIn, T *rOut, auto sendFn, auto recvFn) {
+      bineSendRecvSplit<T, RedOp, Proto>(tid, nthreads, work, sIn, rOut, sendPeer, recvPeer,
+                                         doSend, doRecv, sendFn, recvFn);
+    });
+    __syncthreads();  // step j+1 sends what step j received
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Send variant
 // ---------------------------------------------------------------------------
@@ -412,7 +443,8 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
   }
 
   // ---- 2. Distance-doubling butterfly, positions == final block ids ----
-  for (int s = 0; s < steps; ++s) {
+  bineAgSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int s, const BinePart &P, auto xfer) {
     const int partner = bineSendPartner(bine->partners, rank, s, steps);
     if (partner >= 0) {
       const int span = 1 << s;
@@ -426,9 +458,9 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
       const int rLo = max(recvBeg, P.ownLo), rHi = min(recvBeg + span, P.ownHi);
       const bool copyHere = (s == 0 && fuseCopy);  // sendBeg == myIdx == rank
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, sendBuf, recvBuf, partner, partner,
-          sHi > sLo, rHi > rLo,
+      xfer(
+          partner, partner,
+          sHi > sLo, rHi > rLo, sendBuf, recvBuf, sendBuf, recvBuf,
           [&](auto &prims) {
             bineForRange(sLo, sHi, P, [&](ssize_t off, int n) {
               if (copyHere)
@@ -442,8 +474,7 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
                          [&](ssize_t off, int n) { prims.directRecv(off, n); });
           });
     }
-    __syncthreads();  // step s+1 sends what step s received
-  }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +516,8 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
   }
 
   // ---- 2. Distance-doubling butterfly in position space ----
-  for (int s = 0; s < steps; ++s) {
+  bineAgSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int s, const BinePart &P, auto xfer) {
     const int partner = bineSendPartner(bine->partners, rank, s, steps);
     if (partner >= 0) {
       const int span = 1 << s;
@@ -495,9 +527,9 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
       const int recvBeg = keepLower ? base + span : base;
       const bool copyHere = (s == 0 && fuseCopy);  // sendBeg == myIdx
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, sendBuf, recvBuf, partner, partner,
-          /*doSend=*/true, /*doRecv=*/true,
+      xfer(
+          partner, partner,
+          /*doSend=*/true, /*doRecv=*/true, sendBuf, recvBuf, sendBuf, recvBuf,
           [&](auto &prims) {
             bineForRange(sendBeg, sendBeg + span, P,
                          [&](ssize_t off, int n) {
@@ -513,8 +545,7 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
                          [&](ssize_t off, int n) { prims.directRecv(off, n); });
           });
     }
-    __syncthreads();  // step s+1 reads data received in step s
-  }
+  });
 
   // ---- 3. Final in-place permutation: block b moves from index(b) to b ----
   const int *idxTbl = bine->index;
@@ -589,26 +620,28 @@ __device__ __forceinline__ void runBineDoubleSend(int tid, int nthreads,
   if (!haveSched) return;
 
   // ---- 2. Reverse of the RS schedule: window start `a`, size 1 << g ----
-  int a = rank;
-  for (int s = steps - 1; s >= 0; --s) {
+  bineAgSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int j, const BinePart &P, auto xfer) {
+    const int s = steps - 1 - j;
+    int a = rank;  // window start after the earlier steps
+    for (int i = 0; i < j; ++i)
+      if ((rank & 1) == (i & 1)) a = (a - (1 << i) + p) % p;
     const int g = steps - 1 - s;
     const int span = 1 << g;
     const bool sendBottom = ((rank & 1) == (g & 1));  // same rule as RS kernel
 
     const int sendStart = a;
     const int recvStart = sendBottom ? (a - span + p) % p : (a + span) % p;
-    if (sendBottom) a = recvStart;
-
     if (active(s)) {
       const int partner = bine->dhlvPartners[rank * steps + s];
       const bool copyHere = (g == 0 && fuseCopy);  // sendStart == rank
 
       // recvStart == partner's sendStart, so both sides see the same wrap
       // point and the same run order.
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, sendBuf, recvBuf, partner, partner,
+      xfer(
+          partner, partner,
           bineCircNonEmpty(sendStart, span, p, P),
-          bineCircNonEmpty(recvStart, span, p, P),
+          bineCircNonEmpty(recvStart, span, p, P), sendBuf, recvBuf, sendBuf, recvBuf,
           [&](auto &prims) {
             bineForCircRange(sendStart, span, p, P, [&](ssize_t off, int n) {
               if (copyHere)
@@ -623,8 +656,7 @@ __device__ __forceinline__ void runBineDoubleSend(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();  // next step sends blocks received in this one
-  }
+  });
 }
 
 // fn(offset, n) for positions [lo, hi), position -> block id via blkOf(pos).
@@ -674,7 +706,8 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
     __syncthreads();
   }
 
-  for (int s = 0; s < steps; ++s) {
+  bineAgSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int s, const BinePart &P, auto xfer) {
     const int partner = bineSendPartner(bine->partners, rank, s, steps);
     if (partner >= 0) {
       const int span = 1 << s;
@@ -688,9 +721,9 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
       const int rLo = max(recvBeg, P.ownLo), rHi = min(recvBeg + span, P.ownHi);
       const bool copyHere = (s == 0 && fuseCopy);  // sendBeg == myIdx, blk == rank
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, sendBuf, recvBuf, partner, partner, sHi > sLo,
-          rHi > rLo,
+      xfer(
+          partner, partner, sHi > sLo,
+          rHi > rLo, sendBuf, recvBuf, sendBuf, recvBuf,
           [&](auto &prims) {
             bineForMapped(sLo, sHi, P, blkOf, [&](ssize_t off, int n) {
               if (copyHere)
@@ -705,8 +738,7 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();  // step s+1 sends what step s received
-  }
+  });
 }
 
 
@@ -904,11 +936,13 @@ __device__ __forceinline__ void bineAgHierButterfly(int tid, int nthreads, ncclD
                                                     ssize_t gridOffset, ssize_t channelCount,
                                                     ssize_t chunkCount, bool fuseCopy) {
   const int x = h.x;
-  for (int s = 0; s < h.S; ++s) {
+  auto step = [&](int s, ssize_t gridOffset, ssize_t channelCount, auto xfer) {
     const int span = 1 << s;
     const int mine = (x >> s) << s, other = mine ^ span;
     const bool copyHere = fuseCopy && s == 0;   // mine == x, posRank[x] == my rank
-    bineAgHierSplit<T, RedOp, Proto>(tid, nthreads, work, h.partner[s], h.partner[s],
+    const T* in = (const T*)work->sendbuff;
+    T* out = (T*)work->recvbuff;
+    xfer(h.partner[s], h.partner[s], true, true, in, out, in, out,
       [&](auto& prims) {
         for (int p = mine; p < mine + span; ++p)
           bineAgHierForBlock(h.posRank[p], count, gridOffset, channelCount, chunkCount,
@@ -923,6 +957,22 @@ __device__ __forceinline__ void bineAgHierButterfly(int tid, int nthreads, ncclD
           bineAgHierForBlock(h.posRank[p], count, gridOffset, channelCount, chunkCount,
                              [&](ssize_t off, int n) { prims.recv(off, n); });
       });
+  };
+  const int64_t nChunks = (channelCount + chunkCount - 1) / chunkCount;
+  if (bineWaveOn<Proto>(BINE_PIPE_AG, h.S, nChunks)) {
+    bineWave<T, RedOp, Proto, /*Direct=*/0>(tid, nthreads, work, h.S, nChunks,
+        [&](int s, int64_t k, auto xfer) {
+          step(s, gridOffset + k * chunkCount, min((int64_t)chunkCount, channelCount - k * chunkCount),
+               xfer);
+        });
+    return;
+  }
+  for (int s = 0; s < h.S; ++s) {
+    step(s, gridOffset, channelCount,
+         [&](int sendPeer, int recvPeer, bool, bool, const T*, T*, const T*, T*, auto sendFn,
+             auto recvFn) {
+           bineAgHierSplit<T, RedOp, Proto>(tid, nthreads, work, sendPeer, recvPeer, sendFn, recvFn);
+         });
     bineAgHierBarrier(nthreads);                  // step s+1 sends what step s received
   }
 }

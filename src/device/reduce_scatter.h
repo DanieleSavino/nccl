@@ -8,6 +8,7 @@
 #include "device.h"
 #include "collectives.h"
 #include "primitives.h"
+#include "bine_wave.h"
 #include "bine.h"
 
 namespace {
@@ -147,6 +148,8 @@ __device__ __forceinline__ BinePart binePartition(ncclDevWorkColl *work,
                                                   int nRanks,
                                                   bool allowPosPartition) {
   BinePart P;
+  // Relabelled channels map positions to different blocks: they cannot split the positions.
+  allowPosPartition = allowPosPartition && !ncclShmem.channel.bine.rotated;
   ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), &P.count,
                   &P.gridOffset, &P.channelCount, &P.chunkCount);
   P.ownLo = 0;
@@ -250,6 +253,43 @@ __device__ __forceinline__ void bineSendRecvSplit(
   }
 }
 
+// Runs the halving steps (j = 0 first): step(j, P, xfer), with xfer as in bineWave
+// (bine_wave.h). One step at a time over the whole slice, or (LL, NCCL_BINE_PIPELINE) as a
+// wavefront over its chunks, which needs a sliced channel (channelCount < count).
+template <typename T, typename RedOp, typename Proto, typename StepFn>
+__device__ __forceinline__ void bineRsSteps(int tid, int nthreads, ncclDevWorkColl *work,
+                                            int nSteps, const BinePart &P, StepFn step) {
+  const int64_t nChunks = (P.channelCount + P.chunkCount - 1) / P.chunkCount;
+  if (P.channelCount != P.count && bineWaveOn<Proto>(BINE_PIPE_RS, nSteps, nChunks)) {
+    bineWave<T, RedOp, Proto, /*Direct=*/1>(tid, nthreads, work, nSteps, nChunks,
+        [&](int j, int64_t k, auto xfer) {
+          BinePart Pk = P;
+          Pk.gridOffset = P.gridOffset + k * P.chunkCount;
+          Pk.channelCount = min(P.chunkCount, P.channelCount - k * P.chunkCount);
+          step(j, Pk, xfer);
+        });
+    return;
+  }
+  for (int j = 0; j < nSteps; ++j) {
+    step(j, P, [&](int sendPeer, int recvPeer, bool doSend, bool doRecv, const T *sIn, T *sOut,
+                   const T *rIn, T *rOut, auto sendFn, auto recvFn) {
+      bineSendRecvSplit<T, RedOp, Proto>(tid, nthreads, work, sIn, sOut, rIn, rOut, sendPeer,
+                                         recvPeer, doSend, doRecv, sendFn, recvFn);
+    });
+    __syncthreads();  // step j+1 sends what step j reduced
+  }
+}
+
+// In place, recvbuff lies inside sendbuff (at block `rank`, or at its start). Returns the block
+// slot of accum that the output overwrites, or -1. A step that writes the output while another
+// thread still sends from that slot would send overwritten data.
+template <typename T>
+__device__ __forceinline__ int bineOutputSlot(const T *accum, const T *output, ssize_t count,
+                                              int nRanks) {
+  const ssize_t d = output - accum;
+  return (d >= 0 && d < count * nRanks) ? (int)(d / count) : -1;
+}
+
 // ---------------------------------------------------------------------------
 // Send variant: halve in position space, then redistribute
 // ---------------------------------------------------------------------------
@@ -280,7 +320,9 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
   auto owns = [&](int pos) { return pos >= P.ownLo && pos < P.ownHi; };
 
   // ---- 1. Halving in position space ----
-  for (int s = steps - 1; s >= 0; --s) {
+  bineRsSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int j, const BinePart &P, auto xfer) {
+    const int s = steps - 1 - j;
     const int partner = bineSendPartner(bine->partners, rank, s, steps);
     if (partner >= 0) {
       const int span = 1 << s;
@@ -298,9 +340,8 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
       // FromOutput reduce, and both ends of a connection must agree on direct vs FIFO, so
       // every op of this kernel is non-direct (like the AllReduce butterfly).
       const bool first = (s == steps - 1);
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, accumBuf, accumBuf, accumBuf, accumBuf, partner,
-          partner, sHi > sLo, rHi > rLo,
+      xfer(
+          partner, partner, sHi > sLo, rHi > rLo, accumBuf, accumBuf, accumBuf, accumBuf,
           [&](auto &prims) {
             bineForRange(sLo, sHi, P, [&](ssize_t off, int n) {
               if (first) prims.send(off, n);
@@ -314,8 +355,7 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();  // step s-1 sends what step s reduced
-  }
+  });
 
   // ---- 2. Redistribution: position myIdx holds block `myIdx` ----
   if (redistTo == rank) {
@@ -326,9 +366,15 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
     }
   } else {
     // The send side reads the finished sum (preOp and postOp already applied): FromOutput.
+    // In place the receive writes a slot of the same buffer: a rank that is sending that very
+    // slot must finish sending before it receives. The rest of its permutation cycle keeps
+    // consuming, so this cannot deadlock.
+    const bool serial = bineOutputSlot<T>(accumBuf, outputBuf, count, nRanks) == myIdx;
+    for (int phase = 0; phase < (serial ? 2 : 1); ++phase) {
     bineSendRecvSplit<T, RedOp, Proto>(
         tid, nthreads, work, accumBuf, accumBuf, accumBuf, outputBuf,
-        redistTo, redistFrom, /*doSend=*/owns(myIdx), /*doRecv=*/owns(rank),
+        redistTo, redistFrom, /*doSend=*/owns(myIdx) && (!serial || phase == 0),
+        /*doRecv=*/owns(rank) && (!serial || phase == 1),
         [&](auto &prims) {
           for (ssize_t e = 0; e < P.channelCount; e += P.chunkCount) {
             const int n = (int)min(P.chunkCount, P.channelCount - e);
@@ -341,6 +387,8 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads,
             prims.recv(P.gridOffset + e, n);   // non-direct on both ends (see above)
           }
         });
+    __syncthreads();
+    }
   }
 }
 
@@ -375,8 +423,13 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
   const bool fusedFinal =
       BINE_RS_FUSE_FINAL && bine->partners[rank * steps + (steps - 1)] >= 0;
 
-  int low = 0, high = nRanks;
-  for (int step = 0; step < steps; ++step) {
+  bineRsSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int step, const BinePart &P, auto xfer) {
+    int low = 0, high = nRanks;  // my range after the earlier steps
+    for (int i = 0; i < step; ++i) {
+      const int m = (low + high) >> 1;
+      if (myIndex < m) high = m; else low = m;
+    }
     const int mid = (low + high) >> 1;
     const bool keepLower = (myIndex < mid);
     const int span = keepLower ? (high - mid) : (mid - low);
@@ -390,13 +443,14 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
       const int rLo = max(recvBegin, P.ownLo);
       const int rHi = min(recvBegin + span, P.ownHi);
       const bool doPost = (step == steps - 1);
-      const bool fuseHere = fusedFinal && doPost;           // span == 1
+      // Not when the block sent in this step is the one the fused write overwrites (in place).
+      const bool fuseHere = fusedFinal && doPost &&         // span == 1
+                            blkOf(sendBegin) != bineOutputSlot<T>(accumBuf, outputBuf, count, nRanks);
       const ssize_t finalBlkOff = (ssize_t)blkOf(recvBegin) * count;
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, accumBuf, accumBuf, accumBuf,
-          fuseHere ? outputBuf : accumBuf, partner, partner, sHi > sLo,
-          rHi > rLo,
+      xfer(
+          partner, partner, sHi > sLo, rHi > rLo, accumBuf, accumBuf, accumBuf,
+          fuseHere ? outputBuf : accumBuf,
           [&](auto &prims) {
             bineForMapped(sLo, sHi, P, blkOf, [&](ssize_t off, int n) {
               prims.directSendFromOutput(off, n);
@@ -409,13 +463,19 @@ __device__ __forceinline__ void runBineBlockByBlock(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();
+  });
 
-    if (keepLower) high = mid; else low = mid;
+  int low = 0, high = nRanks;
+  for (int i = 0; i < steps; ++i) {
+    const int m = (low + high) >> 1;
+    if (myIndex < m) high = m; else low = m;
   }
 
   // Position `low` is held by order[low]; should equal `rank`.
-  if (!fusedFinal && outputBuf != accumBuf && owns(low)) {
+  // The last step (which sent position low ^ 1) was not fused if that block is the output slot.
+  const bool fusedDone = fusedFinal &&
+      blkOf(low ^ 1) != bineOutputSlot<T>(accumBuf, outputBuf, count, nRanks);
+  if (!fusedDone && outputBuf != accumBuf + (ssize_t)blkOf(low) * count && owns(low)) {
     const ssize_t src = (ssize_t)blkOf(low) * count;
     for (ssize_t e = tid; e < P.channelCount; e += nthreads)
       outputBuf[P.gridOffset + e] = accumBuf[src + P.gridOffset + e];
@@ -447,30 +507,37 @@ __device__ __forceinline__ void runBineDoubleSend(int tid, int nthreads,
     if (g % 2 == 0) M_down_even += (1 << g);
     else            M_up_even += (1 << g);
   }
-  int a = (rank % 2 == 0) ? (rank - M_down_even) % p : (rank - M_up_even) % p;
-  if (a < 0) a += p;
+  int a0 = (rank % 2 == 0) ? (rank - M_down_even) % p : (rank - M_up_even) % p;
+  if (a0 < 0) a0 += p;
 
   const bool fusedFinal = BINE_RS_FUSE_FINAL && steps > 0 &&
                           bine->dhlvPartners[rank * steps + (steps - 1)] >= 0;
 
-  for (int s = 0; s < steps; ++s) {
+  bineRsSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int s, const BinePart &P, auto xfer) {
+    int a = a0;  // window start after the earlier steps
+    for (int i = 0; i < s; ++i) {
+      const int gi = steps - 1 - i;
+      a = (a + (((rank % 2) == (gi % 2)) ? (1 << gi) : 0)) % p;
+    }
     const int partner = bine->dhlvPartners[rank * steps + s];
     const int g = steps - 1 - s;
     const int span = 1 << g;
     const bool sendBottom = ((rank % 2) == (g % 2));
     const int sendStart = (a + (sendBottom ? 0 : span)) % p;
     const int recvStart = (a + (sendBottom ? span : 0)) % p;
-    a = recvStart;  // kept half == received half. Updated even if idle this step.
+    // kept half == received half: the next window starts at recvStart, idle or not
 
     if (partner >= 0) {
       const bool doPost = (s == steps - 1);
-      const bool fuseHere = fusedFinal && doPost;  // span == 1, recvStart == rank
+      // Not when the block sent here is the one the fused write overwrites (in place).
+      const bool fuseHere = fusedFinal && doPost &&  // span == 1, recvStart == rank
+                            sendStart != bineOutputSlot<T>(accumBuf, outputBuf, count, p);
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, accumBuf, accumBuf, accumBuf,
-          fuseHere ? outputBuf : accumBuf, partner, partner,
-          bineCircNonEmpty(sendStart, span, p, P),
-          bineCircNonEmpty(recvStart, span, p, P),
+      xfer(
+          partner, partner, bineCircNonEmpty(sendStart, span, p, P),
+          bineCircNonEmpty(recvStart, span, p, P), accumBuf, accumBuf, accumBuf,
+          fuseHere ? outputBuf : accumBuf,
           [&](auto &prims) {
             bineForCircRange(sendStart, span, p, P, [&](ssize_t off, int n) {
               prims.directSendFromOutput(off, n);
@@ -483,11 +550,13 @@ __device__ __forceinline__ void runBineDoubleSend(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();
-  }
+  });
 
   // Distance halving leaves block `rank` at position `rank`.
-  if (!fusedFinal && outputBuf != accumBuf && owns(rank)) {
+  // The last step sends its partner's block: not fused when that is the output slot.
+  const bool fusedDone = fusedFinal && bine->dhlvPartners[rank * steps + (steps - 1)] !=
+                                           bineOutputSlot<T>(accumBuf, outputBuf, count, p);
+  if (!fusedDone && outputBuf != accumBuf + (ssize_t)rank * count && owns(rank)) {
     const ssize_t src = (ssize_t)rank * count;
     for (ssize_t e = tid; e < P.channelCount; e += nthreads)
       outputBuf[P.gridOffset + e] = accumBuf[src + P.gridOffset + e];
@@ -531,7 +600,9 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
       BINE_RS_FUSE_FINAL && bineSendPartner(bine->partners, rank, 0, steps) >= 0;
 
   // ---- 2. Halving in position space ----
-  for (int s = steps - 1; s >= 0; --s) {
+  bineRsSteps<T, RedOp, Proto>(tid, nthreads, work, steps, P,
+                               [&](int j, const BinePart &P, auto xfer) {
+    const int s = steps - 1 - j;
     const int partner = bineSendPartner(bine->partners, rank, s, steps);
     if (partner >= 0) {
       const int span = 1 << s;
@@ -540,11 +611,13 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
       const int sendBeg = keepLower ? base + span : base;
       const int recvBeg = keepLower ? base : base + span;
       const bool doPost = (s == 0);
-      const bool fuseHere = fusedFinal && doPost;  // span == 1, recvBeg == myIdx
+      // Not when the position sent here is the one the fused write overwrites (in place).
+      const bool fuseHere = fusedFinal && doPost &&  // span == 1, recvBeg == myIdx
+                            sendBeg != bineOutputSlot<T>(accumBuf, outputBuf, count, nRanks);
 
-      bineSendRecvSplit<T, RedOp, Proto>(
-          tid, nthreads, work, accumBuf, accumBuf, accumBuf,
-          fuseHere ? outputBuf : accumBuf, partner, partner, true, true,
+      xfer(
+          partner, partner, true, true, accumBuf, accumBuf, accumBuf,
+          fuseHere ? outputBuf : accumBuf,
           [&](auto &prims) {
             bineForRange(sendBeg, sendBeg + span, P,
                          [&](ssize_t off, int n) {
@@ -558,12 +631,13 @@ __device__ __forceinline__ void runBinePermutation(int tid, int nthreads,
             });
           });
     }
-    __syncthreads();
-  }
+  });
 
   // ---- 3. Final copy: position myIdx holds block `rank` ----
   T *mySeg = accumBuf + (ssize_t)myIdx * count;
-  if (!fusedFinal && outputBuf != mySeg) {
+  const bool fusedDone = fusedFinal &&
+      (myIdx ^ 1) != bineOutputSlot<T>(accumBuf, outputBuf, count, nRanks);
+  if (!fusedDone && outputBuf != mySeg) {
     for (ssize_t e = tid; e < P.channelCount; e += nthreads)
       outputBuf[P.gridOffset + e] = mySeg[P.gridOffset + e];
   }
@@ -858,13 +932,14 @@ __device__ __forceinline__ void bineRsHierButterfly(int tid, int nthreads, ncclD
                                                     ssize_t gridOffset, ssize_t channelCount,
                                                     ssize_t chunkCount, bool fromOutput) {
   const int x = h.x;
-  for (int s = h.S - 1; s >= 0; --s) {
+  auto step = [&](int s, ssize_t gridOffset, ssize_t channelCount, auto xfer) {
     const int span = 1 << s;
     const int mine = (x >> s) << s, other = mine ^ span;
     const bool first = !fromOutput && s == h.S - 1;   // own input not read yet
     const bool post = (s == 0);
-    bineRsHierSplit<T, RedOp, Proto>(tid, nthreads, work, h.partner[s], h.partner[s],
-                                     work->sendbuff,
+    const T* in = (const T*)work->sendbuff;
+    T* acc = (T*)work->sendbuff;
+    xfer(h.partner[s], h.partner[s], true, true, in, acc, in, acc,
       [&](auto& prims) {
         for (int p = other; p < other + span; ++p)
           bineRsHierForBlock(h.posRank[p], count, gridOffset, channelCount, chunkCount,
@@ -881,6 +956,23 @@ __device__ __forceinline__ void bineRsHierButterfly(int tid, int nthreads, ncclD
                                else       prims.recvReduceCopyFromOutput(off, off, n, post);
                              });
       });
+  };
+  const int64_t nChunks = (channelCount + chunkCount - 1) / chunkCount;
+  if (bineWaveOn<Proto>(BINE_PIPE_RS, h.S, nChunks)) {
+    bineWave<T, RedOp, Proto, /*Direct=*/0>(tid, nthreads, work, h.S, nChunks,
+        [&](int j, int64_t k, auto xfer) {
+          step(h.S - 1 - j, gridOffset + k * chunkCount,
+               min((int64_t)chunkCount, channelCount - k * chunkCount), xfer);
+        });
+    return;
+  }
+  for (int s = h.S - 1; s >= 0; --s) {
+    step(s, gridOffset, channelCount,
+         [&](int sendPeer, int recvPeer, bool, bool, const T*, T*, const T*, T*, auto sendFn,
+             auto recvFn) {
+           bineRsHierSplit<T, RedOp, Proto>(tid, nthreads, work, sendPeer, recvPeer,
+                                            work->sendbuff, sendFn, recvFn);
+         });
     bineRsHierBarrier(nthreads);                  // step s-1 sends what step s reduced
   }
 }

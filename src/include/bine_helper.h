@@ -93,6 +93,7 @@ static inline ncclResult_t ncclBineVariantFromString(const char* str, ncclBineVa
   return ncclSuccess;
 }
 
+
 #ifndef BINE_AR_MAX_FAN
   // Max children per rank = max fan the Primitives templates support.
   #if defined(NCCL_MAX_DIRECT_ARITY)
@@ -102,12 +103,17 @@ static inline ncclResult_t ncclBineVariantFromString(const char* str, ncclBineVa
   #endif
 #endif
 
+#define BINE_RD_MAX_RECV 8     // most senders one fused receive of the multi-lane Reduce takes
+
 // Topology-aware AllReduce (NCCL_BINE_VARIANT=HIER): this rank's place in the node hierarchy.
 // Same on every channel; filled by ncclBineInit, kept in the host tables (proxy, transport) and
 // in ncclBine (device).
 // ok flags (also ncclBine::hierOk, the bineKernelFor argument):
 #define BINE_HIER_OK       1   // uniform GPUs per node, power-of-two node count, fan fits
 #define BINE_HIER_TREE_OK  2   // also S <= BINE_AR_MAX_FAN: the node-level tree fits one fan
+#define BINE_HIER_RD_FAN   16  // (nLocal - 1) + log2(nNodes) <= BINE_RD_MAX_RECV: Reduce fits one op
+#define BINE_HIER_ROOTED_FORCE 32  // ... for every size (NCCL_BINE_ROOTED=HIER); else only above the thresholds
+#define BINE_HIER_ROOTED   8   // Broadcast / Reduce use the multi-lane kernels (NCCL_BINE_ROOTED=HIER)
 #define BINE_HIER_CONSEC   4   // every node's ranks are consecutive in local-index order
                                // (rankOf[n*nLocal + j] == rankOf[n*nLocal] + j): the AllGather
                                // (ReduceScatter) intra-node phase can gather from (scatter to)
@@ -173,6 +179,8 @@ static int bineNstepsPerLoop(ncclFunc_t coll, int halvingSteps, int doublingStep
 typedef enum {
   BINE_KERNEL_NONE = 0,   // unsupported combination (proxy and connect report it)
   BINE_KERNEL_ROOTED,     // Broadcast / Reduce: halving tree rooted at the call's root
+  BINE_KERNEL_BC_HIER,    // Broadcast: root-node scatter + Bine tree per lane + intra-node allgather
+  BINE_KERNEL_RD_HIER,    // Reduce: intra-node reduce-scatter + Bine tree per lane + gather to root
   BINE_KERNEL_TREE,       // AR/AG/RS: one fixed-root tree per channel (ncclBineArRoot)
   BINE_KERNEL_BUTTERFLY,  // bulk-synchronous butterfly; buffer management picks the kernel
   BINE_KERNEL_PAT,        // AG: PAT-scheduler butterfly (SIMPLE); buffer management picks the algo
@@ -185,6 +193,8 @@ typedef enum {
 static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
   switch (k) {
     case BINE_KERNEL_ROOTED:    return "ROOTED_TREE";
+    case BINE_KERNEL_BC_HIER:
+    case BINE_KERNEL_RD_HIER:   return "HIERARCHICAL_ROOTED";
     case BINE_KERNEL_TREE:      return "TREE";
     case BINE_KERNEL_BUTTERFLY: return "BUTTERFLY";
     case BINE_KERNEL_PAT:       return "PAT";
@@ -198,14 +208,33 @@ static inline const char* ncclBineKernelToString(ncclBineKernel_t k) {
 
 // S = nDoublingSteps (nRanks == 1 << S, Bine is disabled otherwise). hierOk = ncclBineHier::ok
 // (BINE_HIER_* flags).
+// bytes: size of the whole call. Broadcast / Reduce pick the multi-lane kernel from a size on (the
+// flat halving tree is faster below it); the default (every size) is for callers that need the
+// kernel the largest calls run (connections are planned for both).
+// NCCL_BINE_ROOTED_MIN=<bytes> replaces all three: hierOk bits 8..15 hold log2 of it (0 = defaults).
+#define BINE_HIER_ROOTED_MIN_SHIFT 8
+#define BINE_ROOTED_HIER_MIN_LL_BC  (128 * 1024)
+#define BINE_ROOTED_HIER_MIN_LL_RD  (512 * 1024)
+#define BINE_ROOTED_HIER_MIN_SIMPLE (1024 * 1024)
 BINE_HD ncclBineKernel_t bineKernelFor(ncclFunc_t coll, ncclBineVariant_t var,
                                        ncclBineBufferManagement_t bm, int proto, int S,
-                                       int hierOk) {
+                                       int hierOk, int64_t bytes = 0x7fffffffffffffffLL) {
   if (S <= 0) return BINE_KERNEL_NONE;
   const bool simple = (proto == NCCL_PROTO_SIMPLE);
   switch (coll) {
   case ncclFuncBroadcast:
   case ncclFuncReduce:
+    // multi-lane (Traff & Hunold, arXiv:1910.13373): needs the node-level tree (TREE_OK) and the
+    // choice NCCL_BINE_ROOTED=HIER (hierOk & ROOTED, set by ncclBineInit)
+    if (var == HIER && (hierOk & BINE_HIER_OK) && (hierOk & BINE_HIER_TREE_OK) &&
+        (hierOk & BINE_HIER_ROOTED) &&
+        (coll == ncclFuncBroadcast || (hierOk & BINE_HIER_RD_FAN)) &&
+        ((hierOk & BINE_HIER_ROOTED_FORCE) ||
+         bytes >= (((hierOk >> BINE_HIER_ROOTED_MIN_SHIFT) & 0xff)
+                       ? (int64_t)1 << ((hierOk >> BINE_HIER_ROOTED_MIN_SHIFT) & 0xff)
+                   : proto == NCCL_PROTO_SIMPLE ? BINE_ROOTED_HIER_MIN_SIMPLE
+                   : coll == ncclFuncBroadcast ? BINE_ROOTED_HIER_MIN_LL_BC : BINE_ROOTED_HIER_MIN_LL_RD)))
+      return coll == ncclFuncBroadcast ? BINE_KERNEL_BC_HIER : BINE_KERNEL_RD_HIER;
     return BINE_KERNEL_ROOTED;
   case ncclFuncAllReduce:
     if (var == TREE) return S <= BINE_AR_MAX_FAN ? BINE_KERNEL_TREE : BINE_KERNEL_NONE;
@@ -384,6 +413,25 @@ __host__ __device__ static inline void
 ncclBineHierTreeNeighbors(const struct ncclBineHier& h, int channelId, int* children,
                           int* nChildren, int* parent) {
   ncclBineHierTreeNodes(h, channelId, children, nChildren, parent);
+  for (int i = 0; i < *nChildren; ++i) children[i] = h.nodeRank[children[i]];
+  if (*parent >= 0) *parent = h.nodeRank[*parent];
+}
+
+// Hierarchical Broadcast / Reduce (BINE_KERNEL_BC_HIER / RD_HIER): where `rank` sits, and my
+// neighbours (global ranks) in the node-level tree of the lane rooted at node `rootNode`.
+// h.rankOf is read, so it works on the host copy and the device copy alike. h.S > 0 for the tree.
+__host__ __device__ static inline void ncclBineHierLocate(const struct ncclBineHier& h, int rank,
+                                                          int* node, int* localIdx) {
+  const int n = h.nLocal << h.S;
+  for (int i = 0; i < n; ++i)
+    if (h.rankOf[i] == rank) { *node = i / h.nLocal; *localIdx = i % h.nLocal; return; }
+  *node = 0; *localIdx = 0;
+}
+__host__ __device__ static inline void
+ncclBineHierRootedNeighbors(const struct ncclBineHier& h, int rootNode, int* children,
+                            int* nChildren, int* parent) {
+  ncclBineArTreeNeighbors(h.treeSend, h.treeRecv, 1 << h.S, h.S, rootNode, h.node, children,
+                          nChildren, parent);
   for (int i = 0; i < *nChildren; ++i) children[i] = h.nodeRank[children[i]];
   if (*parent >= 0) *parent = h.nodeRank[*parent];
 }

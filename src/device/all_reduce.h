@@ -9,6 +9,8 @@
 #include "bine.h"
 #include "collectives.h"
 #include "primitives.h"
+#include "bine_wave.h"
+#include "bine_hier_intra.h"
 
 namespace {
   template<typename T, typename RedOp, typename Proto>
@@ -206,12 +208,6 @@ __device__ __forceinline__ void runBineTree(int tid, int nthreads, ncclDevWorkCo
 // other, so both ends always issue the same number of ops, in the same order. The proxy mirrors
 // the counts in SaveProxyBineArButterfly.
 
-// Work-wide barrier over the threads running this work. Barrier 1 is never used by Primitives
-// (they use 15-group / 14-group), and unlike __syncthreads it does not assume nthreads==blockDim.
-__device__ __forceinline__ void bineArWorkBarrier(int nthreads) {
-  if (nthreads == WARP_SIZE) __syncwarp();
-  else barrier_sync(1, nthreads);
-}
 
 template <typename T>
 __device__ __forceinline__ void bineArLocalCopy(int tid, int nthreads, ncclDevWorkColl* work,
@@ -288,6 +284,78 @@ __device__ __forceinline__ void bineArButterfly(int tid, int nthreads, ncclDevWo
         fn((intptr_t)off, n);
       }
   };
+
+  // Wavefront over the loops (LL, NCCL_BINE_PIPELINE): the same steps as below, with the fused
+  // step split in two (send partial + recvReduceCopy, then send final + recv), so each
+  // connection still carries "partial, final" per loop.
+  if (bineWaveOn<Proto>(BINE_PIPE_AR, S, g.nLoops)) {
+    const T* in = (const T*)work->sendbuff;
+    T* out = (T*)work->recvbuff;
+    bineWave<T, RedOp, Proto, /*Direct=*/0>(tid, nthreads, work, 2 * S, g.nLoops,
+        [&](int j, int64_t l, auto xfer) {
+          auto forLoop = [&](int a, int span, auto fn) {
+            const int np = bineArPieces(g, span);
+            for (int k = 0; k < np; ++k) {
+              int64_t off;
+              const int n = bineArPiece(g, base, end, nRanks, (int)l, a, span, k, &off);
+              fn((intptr_t)off, n);
+            }
+          };
+          // stages: RS s = S-1..1, fused a, fused b, AG s = 1..S-1
+          const int s = j < S - 1 ? S - 1 - j : (j <= S ? 0 : j - S);
+          const int span  = 1 << s;
+          const int mine  = (x >> s) << s;
+          const int other = mine ^ span;
+          if (j < S - 1) {
+            const bool first = !fromOutput && s == S - 1;
+            xfer(partner[s], partner[s], true, true, in, out, in, out,
+              [&](auto& prims) {
+                forLoop(other, span, [&](intptr_t off, int n) {
+                  if (first) prims.send(off, n);
+                  else       prims.sendFromOutput(off, n);
+                });
+              },
+              [&](auto& prims) {
+                forLoop(mine, span, [&](intptr_t off, int n) {
+                  if (first) prims.recvReduceCopy(off, off, n);
+                  else       prims.recvReduceCopyFromOutput(off, off, n);
+                });
+              });
+          } else if (j == S - 1) {
+            const bool first = !fromOutput && S == 1;
+            xfer(partner[0], partner[0], true, true, in, out, in, out,
+              [&](auto& prims) {
+                forLoop(x ^ 1, 1, [&](intptr_t off, int n) {
+                  if (first) prims.send(off, n);
+                  else       prims.sendFromOutput(off, n);
+                });
+              },
+              [&](auto& prims) {
+                forLoop(x, 1, [&](intptr_t off, int n) {
+                  if (first) prims.recvReduceCopy(off, off, n, /*postOp=*/true);
+                  else       prims.recvReduceCopyFromOutput(off, off, n, /*postOp=*/true);
+                });
+              });
+          } else if (j == S) {
+            xfer(partner[0], partner[0], true, true, in, out, in, out,
+              [&](auto& prims) {
+                forLoop(x, 1, [&](intptr_t off, int n) { prims.sendFromOutput(off, n); });
+              },
+              [&](auto& prims) {
+                forLoop(x ^ 1, 1, [&](intptr_t off, int n) { prims.recv(off, n); });
+              });
+          } else {
+            xfer(partner[s], partner[s], true, true, in, out, in, out,
+              [&](auto& prims) {
+                forLoop(mine, span, [&](intptr_t off, int n) { prims.sendFromOutput(off, n); });
+              },
+              [&](auto& prims) {
+                forLoop(other, span, [&](intptr_t off, int n) { prims.recv(off, n); });
+              });
+          }
+        });
+    return;
+  }
 
   // ---- 1. Reduce-scatter, kernel steps S-1 .. 1 ----
   for (int s = S - 1; s >= 1; --s) {
@@ -375,6 +443,42 @@ template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void bineArRecDoubling(int tid, int nthreads, ncclDevWorkColl *work,
                                                   int S, const int* partner, int64_t base,
                                                   int64_t len, ssize_t chunkCount, bool fromOutput) {
+  const int64_t nChunks = (len + chunkCount - 1) / chunkCount;
+  // Wavefront (NCCL_BINE_PIPELINE): in iteration t, step j works on chunk t-j, so chunk k of
+  // step j+1 is sent as soon as chunk k of step j is reduced, without waiting for the rest of the
+  // vector. All sends of an iteration are posted before its receives. Each connection carries the
+  // same ops in the same order as below, so the proxy and the partner are unaffected.
+  if (bineWaveOn<Proto>(BINE_PIPE_AR_RD, S, nChunks)) {
+    for (int64_t t = 0; t < nChunks + S - 1; ++t) {
+      for (int j = 0; j < S; ++j) {
+        const int64_t k = t - j;
+        if (k < 0 || k >= nChunks) continue;
+        int peer = partner[S - 1 - j];
+        const ssize_t off = base + k * chunkCount;
+        const int n = (int)min((int64_t)chunkCount, len - k * chunkCount);
+        Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0> prims(
+            tid, nthreads, nullptr, &peer, work->sendbuff, work->recvbuff, work->redOpArg,
+            0, 0, 0, work);
+        if (!fromOutput && j == 0) prims.send(off, n);
+        else                       prims.sendFromOutput(off, n);
+      }
+      for (int j = 0; j < S; ++j) {
+        const int64_t k = t - j;
+        if (k < 0 || k >= nChunks) continue;
+        int peer = partner[S - 1 - j];
+        const ssize_t off = base + k * chunkCount;
+        const int n = (int)min((int64_t)chunkCount, len - k * chunkCount);
+        const bool last = (j == S - 1);
+        Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0> prims(
+            tid, nthreads, &peer, nullptr, work->sendbuff, work->recvbuff, work->redOpArg,
+            0, 0, 0, work);
+        if (!fromOutput && j == 0) prims.recvReduceCopy(off, off, n, /*postOp=*/last);
+        else                       prims.recvReduceCopyFromOutput(off, off, n, /*postOp=*/last);
+      }
+      bineArWorkBarrier(nthreads);           // iteration t+1 sends what iteration t wrote
+    }
+    return;
+  }
   for (int j = 0; j < S; ++j) {
     int peer = partner[S - 1 - j];           // paper step j
     const bool first = !fromOutput && j == 0, last = (j == S - 1);
@@ -442,115 +546,6 @@ __device__ __forceinline__ void runBineRecDoubling(int tid, int nthreads, ncclDe
 // scatter / gather skip the size FIFO, which only intra-node transports can do: fine here,
 // phases 1 and 3 only talk to GPUs of the same node.
 //
-// Intra-node phase, LL / LL128: pairwise rounds over the bineArSplit layout. Per connection:
-// nChunks ops (columns k*C of the receiver's segment), the same counts as the SIMPLE version.
-template <typename T, typename RedOp, typename Proto>
-__device__ __forceinline__ void bineHierIntraRounds(int tid, int nthreads, ncclDevWorkColl *work,
-                                                    const ncclBineHier& h, int64_t gridOffset,
-                                                    int64_t channelCount, const BineHierGeom& hg,
-                                                    bool reduceScatter, bool postOp) {
-  const int L = h.nLocal, mine = h.localIdx;
-  // localPeers skips my own index
-  auto peerOf = [&](int li) { return h.localPeers[li < mine ? li : li - 1]; };
-  for (int r = 1; r < L; ++r) {
-    const int to = (mine + r) % L, from = (mine - r + L) % L;
-    const int first = (r == 1), last = (r == L - 1);
-    if (tid < (nthreads / 2 / WARP_SIZE) * WARP_SIZE) {
-      int peers[1] = {peerOf(to)};
-      Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0> prims(
-          tid, (nthreads / 2 / WARP_SIZE) * WARP_SIZE, nullptr, peers, work->sendbuff,
-          work->recvbuff, work->redOpArg, 0 * Proto::MaxGroupWidth, 0, 0, work);
-      // RS: the receiver's segment of my input; AG: my final segment
-      const int seg = reduceScatter ? to : mine;
-      for (int k = 0; k < hg.nChunks; ++k) {
-        const intptr_t off = gridOffset + (int64_t)seg * hg.seg + (int64_t)k * hg.C;
-        const int n = bineHierOpElems(hg, channelCount, seg, k);
-        if (reduceScatter) prims.send(off, n); else prims.sendFromOutput(off, n);
-      }
-    } else {
-      const int nSend = (nthreads / 2 / WARP_SIZE) * WARP_SIZE;
-      int peers[1] = {peerOf(from)};
-      Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0> prims(
-          tid - nSend, nthreads - nSend, peers, nullptr, work->sendbuff, work->recvbuff,
-          work->redOpArg, 1 * Proto::MaxGroupWidth, 0, 0, work);
-      // RS: my segment, input + every peer, one peer per round; AG: the sender's segment
-      const int seg = reduceScatter ? mine : from;
-      for (int k = 0; k < hg.nChunks; ++k) {
-        const intptr_t off = gridOffset + (int64_t)seg * hg.seg + (int64_t)k * hg.C;
-        const int n = bineHierOpElems(hg, channelCount, seg, k);
-        if (!reduceScatter)  prims.recv(off, n);
-        else if (first)      prims.recvReduceCopy(off, off, n, postOp && last);
-        else                 prims.recvReduceCopyFromOutput(off, off, n, postOp && last);
-      }
-    }
-    // no barrier between rounds: the send side reads only sendbuff (RS) or my final segment
-    // (AG); the receive side's rounds are ordered within its own thread group.
-  }
-}
-
-// Intra-node phase, SIMPLE: scatter / gather, one op covers every local peer.
-template <typename T, typename RedOp>
-__device__ __forceinline__ void bineHierIntraScatter(int tid, int nthreads, ncclDevWorkColl *work,
-                                                     const ncclBineHier& h, int64_t gridOffset,
-                                                     int64_t channelCount, const BineHierGeom& hg,
-                                                     bool reduceScatter, bool postOp) {
-  using Proto = ProtoSimple<1, 1>;
-  const int nSend = (nthreads / 2 / WARP_SIZE) * WARP_SIZE;
-  const int mine  = h.localIdx;
-  int peers[BINE_AR_MAX_FAN];
-  for (int i = 0; i < BINE_AR_MAX_FAN; ++i) peers[i] = h.localPeers[i];
-  if (tid < nSend) {
-    Primitives<T, RedOp, FanAsymmetric<0, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0> prims(
-        tid, nSend, nullptr, peers, work->sendbuff, work->recvbuff, work->redOpArg,
-        0 * Proto::MaxGroupWidth, 0, 0, work);
-    for (int k = 0; k < hg.nChunks; ++k) {
-      const int64_t e = (int64_t)k * hg.C;
-      if (reduceScatter)   // segment j's columns [e, e+C) to local GPU j (mine skipped)
-        prims.scatter(gridOffset + e, channelCount - e, (int)min(hg.C, hg.seg - e), hg.seg,
-                      mine, mine);
-      else                 // my final segment to every local GPU
-        prims.sendFromOutput(gridOffset + (int64_t)mine * hg.seg + e,
-                             bineHierOpElems(hg, channelCount, mine, k));
-    }
-  } else {
-    Primitives<T, RedOp, FanAsymmetric<BINE_AR_MAX_FAN, 0>, /*Direct=*/0, Proto, 0> prims(
-        tid - nSend, nthreads - nSend, peers, nullptr, work->sendbuff, work->recvbuff,
-        work->redOpArg, 1 * Proto::MaxGroupWidth, 0, 0, work);
-    for (int k = 0; k < hg.nChunks; ++k) {
-      const int64_t e = (int64_t)k * hg.C;
-      if (reduceScatter) { // my segment: own input + every local peer's
-        const intptr_t off = gridOffset + (int64_t)mine * hg.seg + e;
-        prims.recvReduceCopy(off, off, bineHierOpElems(hg, channelCount, mine, k), postOp);
-      } else {             // every other segment, each from its owner
-        prims.gather(gridOffset + e, channelCount - e, (int)min(hg.C, hg.seg - e), hg.seg,
-                     mine, mine);
-      }
-    }
-  }
-}
-
-// scatter / gather exist only in prims_simple.h: pick the implementation at compile time.
-template <typename T, typename RedOp, typename Proto, int ProtoId = Proto::Id>
-struct BineHierIntra {
-  __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work,
-                                             const ncclBineHier& h, int64_t gridOffset,
-                                             int64_t channelCount, const BineHierGeom& hg,
-                                             bool reduceScatter, bool postOp) {
-    bineHierIntraRounds<T, RedOp, Proto>(tid, nthreads, work, h, gridOffset, channelCount, hg,
-                                         reduceScatter, postOp);
-  }
-};
-template <typename T, typename RedOp, typename Proto>
-struct BineHierIntra<T, RedOp, Proto, NCCL_PROTO_SIMPLE> {
-  __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work,
-                                             const ncclBineHier& h, int64_t gridOffset,
-                                             int64_t channelCount, const BineHierGeom& hg,
-                                             bool reduceScatter, bool postOp) {
-    bineHierIntraScatter<T, RedOp>(tid, nthreads, work, h, gridOffset, channelCount, hg,
-                                   reduceScatter, postOp);
-  }
-};
-
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineHier(int tid, int nthreads, ncclDevWorkColl *work) {
   ncclBine *bine = &ncclShmem.channel.bine;

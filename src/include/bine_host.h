@@ -9,6 +9,13 @@
 #include <algorithm>
 #include <vector>
 
+// Schedule tables of one channel: with NCCL_BINE_ROTATE, channel c uses relabelling class c % 3.
+template <typename Comm>
+static inline const ncclBineTables& bineChanTables(const Comm* comm, int channelId) {
+  const int cls = comm->bineRotate ? channelId % 3 : 0;
+  return cls ? comm->bineHostRot[cls - 1] : comm->bineHost;
+}
+
 // Peers `rank` exchanges data with when running kernel k for `coll` on channel `channelId`.
 // Every peer is used in both directions by at least one of the kernels, so the transport
 // connects them both ways. Result is sorted and unique, without `rank`.
@@ -50,6 +57,17 @@ static inline void bineKernelPeers(const ncclBineTables& t, int rank, int channe
     break;
   case BINE_KERNEL_AR_RD:
     addPartners(false);
+    break;
+  case BINE_KERNEL_BC_HIER:                 // local GPUs + the lane tree of every possible root node
+  case BINE_KERNEL_RD_HIER:
+    for (int i = 0; i < t.hier.nLocal - 1; ++i) add(t.hier.localPeers[i]);
+    if (t.hier.S > 0)
+      for (int rn = 0; rn < (1 << t.hier.S); ++rn) {
+        int children[BINE_AR_MAX_FAN], nChildren, parent;
+        ncclBineHierRootedNeighbors(t.hier, rn, children, &nChildren, &parent);
+        for (int i = 0; i < nChildren; ++i) add(children[i]);
+        add(parent);
+      }
     break;
   case BINE_KERNEL_AR_HIER:                 // local GPUs + same-local-index GPUs of other nodes
   case BINE_KERNEL_AG_HIER:                 // (same peers: the AG and RS phases mirror the AR

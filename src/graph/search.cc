@@ -1334,7 +1334,15 @@ NCCL_PARAM(P2pPxnLevel, "P2P_PXN_LEVEL", 2);
 ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoGraph* graph, int channelId, int peerRank, int64_t* id, int* dev, int* proxyRank) {
   int64_t netId = -1;
   int netDev = -1;
-  if (graph) {
+  if (graph && comm->bineNicLocal) {
+    // INFO: [HLC] Bine peers are not ring / tree neighbours: every GPU of a node talks to other
+    // nodes, so the graph's one NIC per channel would be far from most of them (GPU Direct RDMA
+    // across the PCIe tree). Use my own local NIC, spread over the channels.
+    NCCLCHECK(ncclTopoGetLocalNet(comm->topo, rank, channelId, &netId, &netDev));
+    if (dev) *dev = netDev;
+    if (id) *id = netId;
+    *proxyRank = rank;
+  } else if (graph) {
     // Honor the net device in the graph
     int channel = channelId%graph->nChannels;
     int ngpus = comm->topo->nodes[GPU].count;

@@ -701,6 +701,65 @@ static ncclResult_t SaveProxyBineRooted(struct ncclComm* comm, struct ncclChanne
   return ncclSuccess;
 }
 
+// Multi-lane Broadcast / Reduce (device/broadcast.h: runBineHierBcast, reduce.h:
+// runBineHierReduce). Ops per connection:
+//   Broadcast, intra-node: nChunks per local peer and direction for the allgather, nChunks more
+//               in the root's node for the scatter from the root; inter-node: ceil(len / chunk)
+//               per tree connection of my lane, rooted at the root's node (parent -> me ->
+//               children).
+//   Reduce, one op per non-empty chunk of the receiver's piece: contributions to the owner of the
+//               piece (cnt(owner) ops to a local peer, and from every local peer to me cnt(me)),
+//               the lane tree (children -> me -> parent, cnt(me) ops) and, in the root's node,
+//               the finished pieces from their owners to the root (cnt(owner) ops).
+static ncclResult_t SaveProxyBineRootedHier(struct ncclComm* comm, struct ncclChannel* channel,
+                                            struct ncclProxyOp* op, bool* justInquire,
+                                            int chunkSteps, bool isReduce) {
+  const struct ncclBineHier& h = comm->bineHost.hier;
+  const int64_t channelCount = (int64_t)op->bineChannelCount;
+  if (channelCount == 0) return ncclSuccess;          // kernel returns early too
+  const BineHierGeom hg = bineHierGeom(channelCount, (int64_t)op->bineChunkCount, op->bineEltSize,
+                                       h.nLocal);
+  int rootNode, rootLocal;
+  ncclBineHierLocate(h, op->root, &rootNode, &rootLocal);
+  const bool inRoot = (h.node == rootNode);
+  const int mine = h.localIdx;
+  auto cnt = [&](int i) -> long {                     // non-empty chunks of piece i
+    const int64_t len = bineHierSegLen(hg, channelCount, i);
+    return (long)((len + hg.C - 1) / hg.C);
+  };
+  for (int i = 0; i < h.nLocal - 1; ++i) {
+    const int li = i < mine ? i : i + 1;               // local index of localPeers[i]
+    long sends, recvs;
+    if (!isReduce) {
+      sends = recvs = hg.nChunks;                       // allgather
+      if (inRoot) {                                     // scatter: root -> every local GPU
+        if (mine == rootLocal) sends += hg.nChunks;
+        if (li == rootLocal)   recvs += hg.nChunks;
+      }
+    } else {
+      sends = cnt(li);                                  // my contributions to the owner of piece li
+      recvs = cnt(mine);                                // theirs to me
+      if (inRoot) {                                     // finished pieces to the root
+        if (mine != rootLocal && li == rootLocal) sends += cnt(mine);
+        if (mine == rootLocal)                    recvs += cnt(li);
+      }
+    }
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, h.localPeers[i], false, sends, chunkSteps));
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, h.localPeers[i], true,  recvs, chunkSteps));
+  }
+  const int64_t len = bineHierSegLen(hg, channelCount, mine);
+  if (h.S == 0 || len == 0) return ncclSuccess;
+  const long rdOps = isReduce ? cnt(mine)
+                              : (long)((len + (int64_t)op->bineChunkCount - 1) / (int64_t)op->bineChunkCount);
+  int children[BINE_AR_MAX_FAN], nChildren, parent;
+  ncclBineHierRootedNeighbors(h, rootNode, children, &nChildren, &parent);
+  for (int i = 0; i < nChildren; ++i)
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, children[i], /*isRecv=*/isReduce, rdOps, chunkSteps));
+  if (parent >= 0)
+    NCCLCHECK(bineReg(comm, channel, op, justInquire, parent, /*isRecv=*/!isReduce, rdOps, chunkSteps));
+  return ncclSuccess;
+}
+
 // Single-root trees (device/*: runBineTree), root ncclBineArRoot(channel).
 //   AR: reduce up + broadcast down, the channel range once per neighbour and direction.
 //   AG: gather up (a child sends its subtree's blocks), broadcast down (all nRanks blocks).
@@ -793,13 +852,13 @@ static int bineXfersCirc(int start, int span, int nRanks, const BineHostPart& P)
 static ncclResult_t SaveProxyBineAgButterfly(struct ncclComm* comm, struct ncclChannel* channel,
                                              struct ncclProxyOp* op, bool* justInquire,
                                              int chunkSteps) {
-  const struct ncclBineTables& t = comm->bineHost;
+  const struct ncclBineTables& t = bineChanTables(comm, channel->id);
   const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
   const int steps = channel->bine.nDoublingSteps;
   const int nRanks = comm->nRanks;
   const int rank = comm->rank;
 
-  const bool allowPos = (buffMan != PERMUTATION);      // must match binePartition calls
+  const bool allowPos = (buffMan != PERMUTATION) && !comm->bineRotate;  // as binePartition
   const BineHostPart P = bineHostPartition(op, nRanks, allowPos);
   if (P.idle) return ncclSuccess;                      // kernel returns early too
 
@@ -869,13 +928,13 @@ static ncclResult_t SaveProxyBineAgButterfly(struct ncclComm* comm, struct ncclC
 static ncclResult_t SaveProxyBineRsButterfly(struct ncclComm* comm, struct ncclChannel* channel,
                                              struct ncclProxyOp* op, bool* justInquire,
                                              int chunkSteps) {
-  const struct ncclBineTables& t = comm->bineHost;
+  const struct ncclBineTables& t = bineChanTables(comm, channel->id);
   const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
   const int steps = channel->bine.nDoublingSteps;
   const int nRanks = comm->nRanks;
   const int rank = comm->rank;
 
-  const bool allowPos = (buffMan != PERMUTATION);      // must match binePartition calls
+  const bool allowPos = (buffMan != PERMUTATION) && !comm->bineRotate;  // as binePartition
   const BineHostPart P = bineHostPartition(op, nRanks, allowPos);
   if (P.idle) return ncclSuccess;                      // kernel returns early too
 
@@ -975,7 +1034,7 @@ static ncclResult_t SaveProxyBineRsButterfly(struct ncclComm* comm, struct ncclC
 static ncclResult_t SaveProxyBineArButterfly(struct ncclComm* comm, struct ncclChannel* channel,
                                              struct ncclProxyOp* op, bool* justInquire,
                                              int chunkSteps) {
-  const struct ncclBineTables& t = comm->bineHost;
+  const struct ncclBineTables& t = bineChanTables(comm, channel->id);
   const int S = t.S, rank = comm->rank;
   if (op->bineChannelCount == 0) return ncclSuccess;  // kernel returns early too
   const BineArGeom g = bineArGeom((int64_t)op->bineChannelCount, (int64_t)op->bineChunkCount,
@@ -994,7 +1053,7 @@ static ncclResult_t SaveProxyBineArButterfly(struct ncclComm* comm, struct ncclC
 static ncclResult_t SaveProxyBineArRecDoubling(struct ncclComm* comm, struct ncclChannel* channel,
                                                struct ncclProxyOp* op, bool* justInquire,
                                                int chunkSteps) {
-  const struct ncclBineTables& t = comm->bineHost;
+  const struct ncclBineTables& t = bineChanTables(comm, channel->id);
   const long n = bineChunks(op);
   for (int s = 0; s < t.S; ++s) {
     const int partner = bineSendPartner(t.partners, comm->rank, s, t.S);
@@ -1170,7 +1229,8 @@ static ncclResult_t SaveProxyBine(struct ncclComm* comm, struct ncclChannel* cha
   const ncclFunc_t coll = static_cast<ncclFunc_t>(op->coll);
   const ncclBineVariant_t var = channel->bine.variant;
   const ncclBineBufferManagement_t bm = channel->bine.bufferManagement;
-  const ncclBineKernel_t k = bineKernelFor(coll, var, bm, op->protocol, t.S, t.hier.ok);
+  const ncclBineKernel_t k = bineKernelFor(coll, var, bm, op->protocol, t.S, t.hier.ok,
+                                           (int64_t)op->bineCount * op->bineEltSize);
   const int savedNsteps = op->nsteps;
   const int chunkSteps = op->chunkSteps > 0 ? op->chunkSteps : 1;
 
@@ -1178,6 +1238,8 @@ static ncclResult_t SaveProxyBine(struct ncclComm* comm, struct ncclChannel* cha
   switch (k) {
   case BINE_KERNEL_ROOTED: ret = SaveProxyBineRooted(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_TREE:   ret = SaveProxyBineTree(comm, channel, op, justInquire, chunkSteps);   break;
+  case BINE_KERNEL_BC_HIER: ret = SaveProxyBineRootedHier(comm, channel, op, justInquire, chunkSteps, false); break;
+  case BINE_KERNEL_RD_HIER: ret = SaveProxyBineRootedHier(comm, channel, op, justInquire, chunkSteps, true);  break;
   case BINE_KERNEL_PAT:    ret = SaveProxyBineAgPat(comm, channel, op, justInquire);              break;
   case BINE_KERNEL_AR_RD:  ret = SaveProxyBineArRecDoubling(comm, channel, op, justInquire, chunkSteps); break;
   case BINE_KERNEL_AR_HIER: ret = SaveProxyBineArHier(comm, channel, op, justInquire, chunkSteps); break;

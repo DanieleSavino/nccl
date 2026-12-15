@@ -9,6 +9,7 @@
 #include "transport.h"
 #include "bootstrap.h"
 #include "bine_host.h"
+#include "param.h"
 #include <nccl.h>
 
 NCCL_PARAM(MultiSegmentRegister, "MULTI_SEGMENT_REGISTER", 1);
@@ -89,6 +90,8 @@ fail:
   goto exit;
 }
 
+NCCL_PARAM(BineLocalNic, "BINE_LOCAL_NIC", -1);
+
 // INFO: [HLC] Bine connections. On every channel, connect (both directions) the union of the
 // peers of every kernel that can run there: for each collective Bine is enabled for and each
 // protocol it may use, bineKernelFor picks the kernel and bineKernelPeers lists its peers. The
@@ -110,6 +113,20 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
              ncclFuncToString(coll), ncclProtoToString(proto), ncclBineVariantToString(var),
              ncclBineBufferManagementToString(bm));
 
+  // A link is set up once, by whoever connects it first. If ring / tree can still be selected,
+  // connect them before Bine so that NCCL's own algorithms keep NCCL's NIC choice on shared links
+  // (with NCCL_ALGO=BINE only, they are never used and Bine gets all of its links).
+  for (int a : { NCCL_ALGO_RING, NCCL_ALGO_TREE }) {
+    bool usable = false;
+    for (ncclFunc_t coll : colls)
+      for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto)
+        usable = usable || comm->bandwidths[coll][a][proto] > 0.0f;
+    if (!usable || comm->initAlgoChannels[a]) continue;
+    if (a == NCCL_ALGO_RING) NCCLCHECK(ncclTransportRingConnect(comm));
+    else NCCLCHECK(ncclTransportTreeConnect(comm));
+    comm->initAlgoChannels[a] = true;
+  }
+
   int connected = 0;
   for (int c = 0; c < comm->nChannels; ++c) {
     std::vector<int> peers;
@@ -117,7 +134,12 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
       for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto) {
         if (comm->bandwidths[coll][NCCL_ALGO_BINE][proto] <= 0.0f) continue;
         const ncclBineKernel_t k = bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok);
-        if (k != BINE_KERNEL_NONE) bineKernelPeers(t, comm->rank, c, coll, k, bm, peers);
+        if (k != BINE_KERNEL_NONE)
+          bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, k, bm, peers);
+        // Broadcast / Reduce: small calls run the flat tree, large ones the multi-lane kernel
+        const ncclBineKernel_t kSmall = bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok, 0);
+        if (kSmall != k && kSmall != BINE_KERNEL_NONE)
+          bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, kSmall, bm, peers);
       }
     if (peers.empty()) continue;
     NCCLCHECK(ncclTransportP2pConnect(comm, c, (int)peers.size(), peers.data(),
@@ -125,8 +147,21 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
     ++connected;
   }
   if (connected == 0) return ncclSuccess;
-  NCCLCHECK(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_TREE], 0));
-  INFO(NCCL_INIT, "Bine: connected peers on %d channels (variant %s, buffer management %s)",
-       connected, ncclBineVariantToString(var), ncclBineBufferManagementToString(bm));
+  // NCCL_BINE_LOCAL_NIC: connections made here (not the ones shared with ring / tree) use the
+  // GPU's local NIC instead of the tree graph's multi-rail choice. Needed by LL (small FIFO
+  // slots; a far NIC costs several times the latency), but it lowers large SIMPLE bandwidth of the
+  // flat kernels. -1 (default): local NIC only if Bine may run a non-SIMPLE protocol, so
+  // NCCL_PROTO=SIMPLE keeps multi-rail. 0 / 1 force it. Every rank must use the same value.
+  bool localNic = ncclParamBineLocalNic() > 0;
+  if (ncclParamBineLocalNic() < 0)
+    for (ncclFunc_t coll : colls)
+      for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto)
+        localNic = localNic || (proto != NCCL_PROTO_SIMPLE && comm->bandwidths[coll][NCCL_ALGO_BINE][proto] > 0.0f);
+  comm->bineNicLocal = localNic;
+  const ncclResult_t setup = ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_TREE], 0);
+  comm->bineNicLocal = false;
+  NCCLCHECK(setup);
+  INFO(NCCL_INIT, "Bine: connected peers on %d channels (variant %s, buffer management %s, local NIC %d)",
+       connected, ncclBineVariantToString(var), ncclBineBufferManagementToString(bm), (int)localNic);
   return ncclSuccess;
 }

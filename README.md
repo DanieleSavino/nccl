@@ -1,76 +1,65 @@
-# NCCL
+<p align="center">
+  <img src="docs/images/hlc_logo.png" alt="HLC Lab" width="240">
+</p>
 
-Optimized primitives for inter-GPU communication.
+# NCCL with Bine collectives
 
-## Introduction
+Developed at the HLC Lab, Sapienza Università di Roma, as part of a Bachelor's thesis on [Bine trees](https://doi.org/10.1145/3712285.3759835).
 
-NCCL (pronounced "Nickel") is a stand-alone library of standard communication routines for GPUs, implementing all-reduce, all-gather, reduce, broadcast, reduce-scatter, as well as any send/receive based communication pattern. It has been optimized to achieve high bandwidth on platforms using PCIe, NVLink, NVswitch, as well as networking using InfiniBand Verbs or TCP/IP sockets. NCCL supports an arbitrary number of GPUs installed in a single node or across multiple nodes, and can be used in either single- or multi-process (e.g., MPI) applications.
+This is a fork of [NVIDIA NCCL](https://github.com/NVIDIA/nccl) that adds the **Bine** family of collective algorithms as a new algorithm, `NCCL_ALGO=BINE`. NCCL's own algorithms (Ring, Tree, NVLS, CollNet, PAT) are left as they are. The original NCCL readme is kept in [README_NCCL.md](README_NCCL.md).
 
-For more information on NCCL usage, please refer to the [NCCL documentation](https://docs.nvidia.com/deeplearning/sdk/nccl-developer-guide/index.html).
+## Why
 
-## Build
+NCCL's Ring and Tree move data between ranks with little regard for how far apart they are in the network. Bine (negabinary, "Bine trees") re-orders the usual binomial tree and butterfly (recursive doubling / halving) so that, at every step, a rank talks to a partner that is closer in the rank numbering than in the classic pattern. If ranks are placed consecutively on nodes and groups, that cuts the amount of data that crosses the slowest links, while keeping the same number of steps (log2 of the rank count). The goal of this fork is to make that idea run as real NCCL kernels, with NCCL's own transports, protocols and proxy, and to measure and tune it against NCCL on a real machine (Leonardo, 4 A100 and 4 InfiniBand NICs per node).
 
-Note: the official and tested builds of NCCL can be downloaded from: https://developer.nvidia.com/nccl. You can skip the following build steps if you choose to use the official builds.
+Bine is meant for power-of-two rank counts. For other counts the algorithm is not offered and NCCL falls back to its own.
 
-To build the library :
+## What is implemented
 
-```shell
-$ cd nccl
-$ make -j src.build
-```
+Everything is selected with `NCCL_ALGO=BINE`. NCCL's tuner does not choose Bine on its own (it models it as Ring), so it has to be requested.
 
-If CUDA is not installed in the default /usr/local/cuda path, you can define the CUDA path with :
+| Collective | Variants | Notes |
+|---|---|---|
+| AllReduce | `TREE`, `BUTTERFLY`, `PAT`, `HIER` | Bine tree and butterfly; recursive-doubling butterfly as `BLOCK_BY_BLOCK` |
+| AllGather | `BUTTERFLY`, `PAT`, `HIER` | |
+| ReduceScatter | `BUTTERFLY`, `PAT`, `HIER` | |
+| Broadcast | flat tree, multi-lane (`HIER`) | root-relative Bine tree; fork converts Broadcast to scatterv + allgatherv unless `NCCL_ALLGATHERV_ENABLE=0` |
+| Reduce | flat tree, multi-lane (`HIER`) | the multi-lane kernel leaves non-root `recvbuff` untouched |
 
-```shell
-$ make src.build CUDA_HOME=<path to cuda install>
-```
+- **Variants** (`NCCL_BINE_VARIANT`): `TREE`, `BUTTERFLY`, `PAT`, and `HIER`, the topology-aware one. `HIER` splits the buffer into one piece per GPU of a node, so every GPU and its own NIC carries 1/L of the data across nodes (the "full-lane" idea of Träff and Hunold, *Decomposing MPI Collectives for Exploiting Multi-lane Communication*), runs the Bine algorithm over the nodes on each piece, and recombines over NVLink. It is the default when several nodes with several GPUs are used.
+- **Buffer management** (`NCCL_BINE_BUFFER_MANAGEMENT`): `SEND`, `BLOCK_BY_BLOCK`, `PERMUTATION`, `DOUBLE_SEND`, which control how the butterfly moves and permutes blocks.
+- **Protocols**: SIMPLE and LL work (LL128 does not work across nodes over InfiniBand, as in NCCL).
+- **Pipelining** of the butterfly steps in LL (`NCCL_BINE_PIPELINE`), channel rotation on one node (`NCCL_BINE_ROTATE`), local NIC choice for Bine links (`NCCL_BINE_LOCAL_NIC`), thread count (`NCCL_BINE_AR_NTHREADS`).
+- **Broadcast / Reduce** (`NCCL_BINE_ROOTED`, `NCCL_BINE_ROOTED_MIN`, `NCCL_BINE_FUSED`): the flat tree is used for small calls and the multi-lane kernel above a size (1 MB SIMPLE, 128 KB / 512 KB LL), with a fused one-operation-per-chunk version of the flat tree (`NCCL_BINE_FUSED`).
 
-NCCL will be compiled and installed in `build/` unless `BUILDDIR` is set.
+The full list of environment variables, with the values, defaults and which collective each one reaches, is in [`tuning/KNOBS.md`](../tuning/KNOBS.md) of the parent `unitccl` repository.
 
-By default, NCCL is compiled for all supported architectures. To accelerate the compilation and reduce the binary size, consider redefining `NVCC_GENCODE` (defined in `makefiles/common.mk`) to only include the architecture of the target platform :
-```shell
-$ make -j src.build NVCC_GENCODE="-gencode=arch=compute_90,code=sm_90"
-```
+Where the code is (all under `src/`): `device/{all_reduce,all_gather,reduce_scatter,broadcast,reduce}.h` and `device/bine_hier_intra.h`, `device/bine_wave.h` for the kernels; `include/bine_helper.h` and `include/bine_host.h` for the schedules and the kernel selection; `graph/connect.cc` for setup and the environment variables; `transport/generic.cc` for the peers each rank connects to; `proxy.cc` for the matching proxy operations (their counts must equal what the kernels do); `enqueue.cc` for launch.
 
-## Install
+## How well it works (Leonardo, up to 128 GPUs, nccl-tests)
 
-To install NCCL on the system, create a package then install it as root.
+Summaries only; details, caveats and plots are in the parent repository (`tuning/REPORT.md`, `plots/bine_tuning/`).
+- Bine is strong in SIMPLE and in the middle message sizes. Over NCCL's best (Ring or Tree), Broadcast is about 1.2x to 2.5x faster and Reduce about 1.6x to 3.5x faster from roughly 256 KB to 16 MB on two or more nodes.
+- NCCL's Ring is still faster for small messages (up to about 16 KB, mostly in LL) and for the largest ones (64 MB and up), where the NICs limit the Bine tree.
+- AllReduce, AllGather and ReduceScatter results are in the report; all collectives pass `nccl-tests -c 1` for the tested rank counts and sizes.
 
-Debian/Ubuntu :
-```shell
-$ # Install tools to create debian packages
-$ sudo apt install build-essential devscripts debhelper fakeroot
-$ # Build NCCL deb package
-$ make pkg.debian.build
-$ ls build/pkg/deb/
-```
+## Build and use
 
-RedHat/CentOS :
-```shell
-$ # Install tools to create rpm packages
-$ sudo yum install rpm-build rpmdevtools
-$ # Build NCCL rpm package
-$ make pkg.redhat.build
-$ ls build/pkg/rpm/
-```
-
-OS-agnostic tarball :
-```shell
-$ make pkg.txz.build
-$ ls build/pkg/txz/
-```
-
-## Tests
-
-Tests for NCCL are maintained separately at https://github.com/nvidia/nccl-tests.
+Build as NCCL (`make -j src.build`, see [README_NCCL.md](README_NCCL.md)). On Leonardo, the `unitccl` tool of the parent repository builds it with `unitccl build nccl --preload`. Then:
 
 ```shell
-$ git clone https://github.com/NVIDIA/nccl-tests.git
-$ cd nccl-tests
-$ make
-$ ./build/all_reduce_perf -b 8 -e 256M -f 2 -g <ngpus>
+NCCL_ALGO=BINE ./all_reduce_perf -b 1K -e 256M -f 2 -g 1
+NCCL_ALGO=BINE NCCL_BINE_VARIANT=HIER NCCL_BINE_BUFFER_MANAGEMENT=SEND ./all_reduce_perf ...
+NCCL_ALGO=BINE NCCL_ALLGATHERV_ENABLE=0 ./broadcast_perf ...      # real Bine Broadcast
 ```
 
-## Copyright
+Knobs must have the same value on every rank. Set `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT` to see which variant and kernel was chosen.
 
-All source code and accompanying documentation is copyright (c) 2015-2020, NVIDIA CORPORATION. All rights reserved.
+## Status and known limits
+- Only power-of-two rank counts; `HIER` needs the same number of GPUs on every node and a power-of-two node count.
+- The Bine tree for Broadcast/Reduce sends one full copy of each piece per child, so it does not reach Ring's bandwidth at the largest sizes.
+- The old step-by-step flat Reduce (`NCCL_BINE_FUSED=OFF`) writes partial sums into non-root `recvbuff` and fails `nccl-tests -c 1`; the defaults do not use it.
+- Tuning settings such as `NCCL_MIN_NCHANNELS=32 NCCL_BUFFSIZE=16M` help large Bine calls but also slow NCCL's Ring, so they are not defaults.
+
+## License
+Same as NCCL, see [LICENSE.txt](LICENSE.txt).

@@ -9,6 +9,7 @@
 #include "bine.h"
 #include "collectives.h"
 #include "primitives.h"
+#include "bine_hier_intra.h"
 #include <cmath>
 
 namespace {
@@ -140,6 +141,136 @@ namespace {
           (void **)&src, 1, (void **)&dst, channelCount);
     }
   }
+
+  // Flat Bine Broadcast, one fused op per chunk: a rank receives from its parent in the halving
+  // tree rooted at `root` and forwards to all its children at once (the same ops per connection
+  // as the step-by-step runBine above, so SaveProxyBineRooted is unchanged). NCCL_BINE_PIPELINE
+  // bit 16 (and LL, LL128: slower fused) select the step-by-step kernel.
+  template <typename T, typename RedOp, typename Proto>
+  __device__ __forceinline__ void runBineBcastFused(int tid, int nthreads, ncclDevWorkColl *work)
+  {
+    ncclBine *bine = &ncclShmem.channel.bine;
+    const int rank = ncclShmem.comm.rank, nRanks = ncclShmem.comm.nRanks;
+    ssize_t gridOffset, channelCount, chunkCount;
+    ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t *)nullptr,
+                    &gridOffset, &channelCount, &chunkCount);
+    int children[BINE_AR_MAX_FAN], nChildren, parent;
+    ncclBineArTreeNeighbors(bine->send, bine->recv, nRanks, bine->nSteps, work->root, rank,
+                            children, &nChildren, &parent);
+    if (parent < 0) {
+      Primitives<T, RedOp, FanAsymmetric<0, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0>
+          prims(tid, nthreads, nullptr, children, work->sendbuff, work->recvbuff,
+                work->redOpArg, 0, 0, 0, work);
+      const bool inPlace = work->sendbuff == work->recvbuff;
+      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+        const int n = (int)min(chunkCount, channelCount - e);
+        if (inPlace) prims.send(gridOffset + e, n);
+        else         prims.copySend(gridOffset + e, gridOffset + e, n);
+      }
+    } else {
+      Primitives<T, RedOp, FanAsymmetric<1, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0>
+          prims(tid, nthreads, &parent, children, work->sendbuff, work->recvbuff,
+                work->redOpArg, 0, 0, 0, work);
+      for (ssize_t e = 0; e < channelCount; e += chunkCount) {
+        const int n = (int)min(chunkCount, channelCount - e);
+        if (nChildren == 0) prims.recv(gridOffset + e, n);
+        else                prims.recvCopySend(gridOffset + e, n);
+      }
+    }
+  }
+
+  template <typename T, typename RedOp, typename Proto>
+  __device__ __forceinline__ void runBineRooted(int tid, int nthreads, ncclDevWorkColl *work)
+  {
+    const ncclBine *bine = &ncclShmem.channel.bine;
+    if ((Proto::Id == NCCL_PROTO_SIMPLE || (bine->pipeline & 32)) && bine->nSteps <= BINE_AR_MAX_FAN)
+      runBineBcastFused<T, RedOp, Proto>(tid, nthreads, work);
+    else
+      runBine<T, RedOp, Proto>(tid, nthreads, work);
+  }
+
+  // Multi-lane Broadcast (NCCL_BINE_VARIANT=HIER + NCCL_BINE_ROOTED=HIER), Traff & Hunold,
+  // arXiv:1910.13373: the channel slice is cut into nLocal pieces (BineHierGeom), local GPU i owns
+  // piece i. Every lane (the GPUs with the same local index) broadcasts its piece over the nodes at
+  // the same time, so all NICs of a node are used.
+  //   1. root node: the root sends piece i to local GPU i (its own piece is copied to recvbuff).
+  //   2. lane i: Bine tree over the nodes rooted at the root's node, the piece from recvbuff.
+  //   3. intra-node allgather of the pieces (all nodes, the root's too).
+  // Per connection op counts: SaveProxyBineRootedHier. Ops past the end of the slice run with 0
+  // elements, so the intra-node counts depend on the geometry only.
+  template <typename T, typename RedOp, typename Proto>
+  __device__ __forceinline__ void runBineHierBcast(int tid, int nthreads, ncclDevWorkColl *work)
+  {
+    const ncclBineHier &h = *ncclShmem.channel.bine.hier;
+    ssize_t gridOffset, channelCount, chunkCount;
+    ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t *)nullptr,
+                    &gridOffset, &channelCount, &chunkCount);
+    if (channelCount == 0) return;
+    const BineHierGeom hg = bineHierGeom(channelCount, chunkCount, (int)sizeof(T), h.nLocal);
+    const int L = h.nLocal, mine = h.localIdx;
+    int rootNode, rootLocal;
+    ncclBineHierLocate(h, work->root, &rootNode, &rootLocal);
+    auto peerOf = [&](int li) { return h.localPeers[li < mine ? li : li - 1]; };
+
+    if (h.node == rootNode) {                       // 1. root node: scatter the pieces
+      if (mine == rootLocal) {
+        const int64_t own = bineHierSegLen(hg, channelCount, mine);
+        if (own > 0 && work->sendbuff != work->recvbuff) {
+          const T *src = (const T *)work->sendbuff + gridOffset + (int64_t)mine * hg.seg;
+          T *dst = (T *)work->recvbuff + gridOffset + (int64_t)mine * hg.seg;
+          reduceCopy<COLL_UNROLL, RedOp, T, 0, 1, 1, 0, 1, 1, /*PreOpSrcs=*/0>(
+              tid, nthreads, work->redOpArg, false, 1, (void **)&src, 1, (void **)&dst, own);
+        }
+        for (int li = 0; li < L; ++li) {
+          if (li == mine) continue;
+          int peers[1] = {peerOf(li)};
+          Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0>
+              prims(tid, nthreads, nullptr, peers, work->sendbuff, work->recvbuff,
+                    work->redOpArg, 0, 0, 0, work);
+          for (int k = 0; k < hg.nChunks; ++k)
+            prims.send(gridOffset + (int64_t)li * hg.seg + (int64_t)k * hg.C,
+                       bineHierOpElems(hg, channelCount, li, k));
+        }
+      } else {
+        int peers[1] = {peerOf(rootLocal)};
+        Primitives<T, RedOp, FanAsymmetric<1, 0>, /*Direct=*/0, Proto, 0>
+            prims(tid, nthreads, peers, nullptr, work->sendbuff, work->recvbuff,
+                  work->redOpArg, 0, 0, 0, work);
+        for (int k = 0; k < hg.nChunks; ++k)
+          prims.recv(gridOffset + (int64_t)mine * hg.seg + (int64_t)k * hg.C,
+                     bineHierOpElems(hg, channelCount, mine, k));
+      }
+      bineArWorkBarrier(nthreads);
+    }
+
+    const int64_t len = bineHierSegLen(hg, channelCount, mine);
+    if (h.S > 0 && len > 0) {                       // 2. lane tree, my piece
+      int children[BINE_AR_MAX_FAN], nChildren, parent;
+      ncclBineHierRootedNeighbors(h, rootNode, children, &nChildren, &parent);
+      const int64_t base = gridOffset + (int64_t)mine * hg.seg;
+      if (parent < 0) {
+        Primitives<T, RedOp, FanAsymmetric<0, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0>
+            prims(tid, nthreads, nullptr, children, work->sendbuff, work->recvbuff,
+                  work->redOpArg, 0, 0, 0, work);
+        for (int64_t e = 0; e < len; e += chunkCount)
+          prims.sendFromOutput(base + e, (int)min((int64_t)chunkCount, len - e));
+      } else {
+        Primitives<T, RedOp, FanAsymmetric<1, BINE_AR_MAX_FAN>, /*Direct=*/0, Proto, 0>
+            prims(tid, nthreads, &parent, children, work->sendbuff, work->recvbuff,
+                  work->redOpArg, 0, 0, 0, work);
+        for (int64_t e = 0; e < len; e += chunkCount) {
+          const int n = (int)min((int64_t)chunkCount, len - e);
+          if (nChildren == 0) prims.recv(base + e, n);
+          else                prims.recvCopySend(base + e, n);
+        }
+      }
+      bineArWorkBarrier(nthreads);
+    }
+
+    if (L > 1)                                      // 3. intra-node allgather
+      BineHierIntra<T, RedOp, Proto>::run(tid, nthreads, work, h, gridOffset, channelCount, hg,
+                                          /*reduceScatter=*/false, /*postOp=*/false);
+  }
 }
 
 template<typename T, typename RedOp>
@@ -164,6 +295,15 @@ struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_LL128
   }
 };
 
+// Same kernel choice as the proxy (SaveProxyBine) and the transport.
+__device__ __forceinline__ bool bineBcastHier(int proto, struct ncclDevWorkColl *work, int eltSize) {
+  const ncclBine *bine = &ncclShmem.channel.bine;
+  ssize_t cnt, off, chCnt, chunk;
+  ncclCollCbdPart(work, ncclShmem.channelId, proto, eltSize, &cnt, &off, &chCnt, &chunk);
+  return bineKernelFor(ncclFuncBroadcast, bine->variant, bine->bufferManagement, proto,
+                       bine->nDoublingSteps, bine->hierOk, (int64_t)cnt * eltSize) == BINE_KERNEL_BC_HIER;
+}
+
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE,
                    NCCL_PROTO_SIMPLE> {
@@ -171,7 +311,10 @@ struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE,
                                       struct ncclDevWorkColl *work) {
     using Proto = ProtoSimple<BROADCAST_CHUNKSTEPS / BROADCAST_SLICESTEPS,
                               BROADCAST_SLICESTEPS>;
-    runBine<T, RedOp, Proto>(tid, nthreads, work);
+    if (bineBcastHier(NCCL_PROTO_SIMPLE, work, sizeof(T)))
+      runBineHierBcast<T, RedOp, ProtoSimple<1, 1>>(tid, nthreads, work);   // chunkSteps = 1
+    else
+      runBineRooted<T, RedOp, Proto>(tid, nthreads, work);
   }
 };
 
@@ -179,7 +322,10 @@ template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL> {
   __device__ __forceinline__ void run(int tid, int nthreads,
                                       struct ncclDevWorkColl *work) {
-    runBine<T, RedOp, ProtoLL>(tid, nthreads, work);
+    if (bineBcastHier(NCCL_PROTO_LL, work, sizeof(T)))
+      runBineHierBcast<T, RedOp, ProtoLL>(tid, nthreads, work);
+    else
+      runBineRooted<T, RedOp, ProtoLL>(tid, nthreads, work);
   }
 };
 
@@ -188,6 +334,9 @@ struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE,
                    NCCL_PROTO_LL128> {
   __device__ __forceinline__ void run(int tid, int nthreads,
                                       struct ncclDevWorkColl *work) {
-    runBine<T, RedOp, ProtoLL128>(tid, nthreads, work);
+    if (bineBcastHier(NCCL_PROTO_LL128, work, sizeof(T)))
+      runBineHierBcast<T, RedOp, ProtoLL128>(tid, nthreads, work);
+    else
+      runBineRooted<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };

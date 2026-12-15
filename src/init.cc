@@ -1611,10 +1611,14 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   // INFO: [HLC] Bine: configuration + schedule tables (host and device), then connections.
   // Needs comm->bandwidths (ncclTopoTuneModel above) to know which collectives may use Bine.
-  // Connected eagerly, so the runtime-connect path must not connect again.
+  // With runtime connect, Bine connects at its first use like every other algorithm: connecting
+  // it here would come before the lazy ring / tree connections, which would then silently reuse
+  // Bine's NIC choice on the links they share.
   NCCLCHECKGOTO(ncclBineInit(comm), ret, fail);
-  NCCLCHECKGOTO(ncclTransportBineConnect(comm), ret, fail);
-  comm->initAlgoChannels[NCCL_ALGO_BINE] = true;
+  if (!comm->runtimeConn) {
+    NCCLCHECKGOTO(ncclTransportBineConnect(comm), ret, fail);
+    comm->initAlgoChannels[NCCL_ALGO_BINE] = true;
+  }
 
   INFO(NCCL_INIT,
      "%d coll channels, %d collnet channels, %d nvls channels, %d p2p channels, %d p2p channels per peer",

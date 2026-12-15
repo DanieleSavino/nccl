@@ -33,6 +33,10 @@
 NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
 NCCL_PARAM(AllgathervEnable, "ALLGATHERV_ENABLE", 1);
 NCCL_PARAM(SymCeThreshold, "SYM_CE_THRESHOLD", 8*1024*1024);
+// INFO: [HLC] Bine AllReduce thread count, see topoGetAlgoInfo.
+NCCL_PARAM(BineArNthreads, "BINE_AR_NTHREADS", 0);
+// Same for AllGather / ReduceScatter (not used by the tree kernels).
+NCCL_PARAM(BineAgrsNthreads, "BINE_AGRS_NTHREADS", 0);
 
 // Returns maximum kernel stack size of all CUDA kernels
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* maxStackSize) {
@@ -2045,7 +2049,34 @@ static ncclResult_t topoGetAlgoInfo(
   nt = nt/WARP_SIZE < 3 ? 3*WARP_SIZE : nt;
   if (info->algorithm == NCCL_ALGO_TREE) nt = NCCL_MAX_NTHREADS; // Tree now uses all threads always.
   if (info->algorithm == NCCL_ALGO_PAT) nt = NCCL_MAX_NTHREADS;
-  if (info->algorithm == NCCL_ALGO_BINE) nt = NCCL_MAX_NTHREADS; // INFO: [HLC] Max threads for bine.
+  if (info->algorithm == NCCL_ALGO_BINE) { // INFO: [HLC] Max threads for bine.
+    // NCCL_BINE_AR_NTHREADS (AllReduce): 0 (default) = keep the size-scaled count computed above (as
+    // Ring / Tree), > 0 = that many threads, all threads when < 0. Default 0.
+    // The tree kernels (TREE, HIER + PERMUTATION) split the block at a point that is only warp
+    // aligned for the full thread count: they always get all threads (as NCCL's Tree does).
+    const struct ncclBine& b = comm->channels[0].bine;
+    // The PAT AllGather kernel hangs with fewer threads too.
+    const bool treeKernel = b.variant == TREE || (b.variant == HIER && b.bufferManagement == PERMUTATION) ||
+                            (b.variant == PAT && info->func == ncclFuncAllGather);
+    int arNt = -1;
+    if (!treeKernel && info->func == ncclFuncAllReduce) arNt = (int)ncclParamBineArNthreads();
+    if (!treeKernel && (info->func == ncclFuncAllGather || info->func == ncclFuncReduceScatter))
+      arNt = (int)ncclParamBineAgrsNthreads();
+    if (arNt < 0) nt = NCCL_MAX_NTHREADS;
+    else if (arNt > 0) nt = std::min(std::max(arNt, 3*WARP_SIZE), NCCL_MAX_NTHREADS);
+    // 0: only small messages (where the size threshold above cut the count) run fewer threads
+    else if (nt >= comm->maxThreads[info->algorithm][info->protocol]) nt = NCCL_MAX_NTHREADS;
+    // Channels: the extra ones (NCCL_BINE_MIN_NCHANNELS, graph/connect.cc) are only for the
+    // multi-lane Broadcast / Reduce in SIMPLE, which gained from 32 channels at large sizes; LL and
+    // the other collectives measured worse with them.
+    const int baseNc = comm->bineBaseChannels;
+    if (baseNc > 0 && nc > baseNc) {
+      const struct ncclBine& b0 = comm->channels[0].bine;
+      const ncclBineKernel_t k0 = bineKernelFor(info->func, b0.variant, b0.bufferManagement, info->protocol,
+                                                comm->bineHost.S, comm->bineHost.hier.ok, (int64_t)nBytes);
+      if (k0 != BINE_KERNEL_BC_HIER && k0 != BINE_KERNEL_RD_HIER) nc = baseNc;
+    }
+  }
   info->nMaxChannels = nc;
   info->nWarps = nt/WARP_SIZE;
 
@@ -2183,7 +2214,16 @@ static ncclResult_t calcCollChunking(
   int sliceSteps = (info->protocol == NCCL_PROTO_SIMPLE && (info->algorithm == NCCL_ALGO_RING || info->algorithm == NCCL_ALGO_BINE)) ? info->sliceSteps : 1;
 
   // XXX: Temporary hack to fix Bine's chunkSteps=1 for AllGather, ReduceScatter and AllReduce.
-  if (info->algorithm == NCCL_ALGO_BINE && (info->func == ncclFuncAllGather || info->func == ncclFuncReduceScatter || info->func == ncclFuncAllReduce)) {
+  // The multi-lane Broadcast / Reduce kernels need the same.
+  bool bineRootedHier = false;
+  if (info->algorithm == NCCL_ALGO_BINE && (info->func == ncclFuncBroadcast || info->func == ncclFuncReduce)) {
+    const struct ncclBine& b0 = comm->channels[0].bine;
+    const ncclBineKernel_t k0 = bineKernelFor(info->func, b0.variant, b0.bufferManagement, info->protocol,
+                                              comm->bineHost.S, comm->bineHost.hier.ok,
+                                              (int64_t)info->count * ncclTypeSize(info->datatype));
+    bineRootedHier = (k0 == BINE_KERNEL_BC_HIER || k0 == BINE_KERNEL_RD_HIER);
+  }
+  if (info->algorithm == NCCL_ALGO_BINE && (bineRootedHier || info->func == ncclFuncAllGather || info->func == ncclFuncReduceScatter || info->func == ncclFuncAllReduce)) {
     info->chunkSteps = 1;
     info->sliceSteps = 1;
     chunkSteps = 1;

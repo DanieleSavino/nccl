@@ -420,6 +420,19 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
     }
   }
 
+  // INFO: [HLC] Bine has no cost model of its own: it is modelled as Tree for AllReduce and as
+  // Ring for the other collectives, whose protocols it shares. Without this it got none of their
+  // LL bandwidth limits and (almost) no per-step latency, and was auto-selected for sizes where
+  // it is several times slower. Ties go to the lower index, so Bine is only used when asked for
+  // (NCCL_ALGO), with the reference algorithm's LL/SIMPLE choice.
+  for (int coll=0; coll<NCCL_NUM_FUNCTIONS; coll++) {
+    const int ref = coll == ncclFuncAllReduce ? NCCL_ALGO_TREE : NCCL_ALGO_RING;
+    for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
+      comm->bandwidths[coll][NCCL_ALGO_BINE][p] = comm->bandwidths[coll][ref][p];
+      comm->latencies[coll][NCCL_ALGO_BINE][p] = comm->latencies[coll][ref][p];
+    }
+  }
+
   // Protocols/Algorithms enable/disable, and user overrides.
   // All are enabled except ll128 which is enabled by default only in certain cases.
   int protoEnable[NCCL_NUM_FUNCTIONS*NCCL_NUM_PROTOCOLS];
@@ -606,6 +619,9 @@ ncclResult_t ncclTopoGetAlgoTime(struct ncclComm* comm, int coll, int algorithm,
   if (bw == 0) {
     *time = -1.0; return ncclSuccess;
   }
+  // INFO: [HLC] Bine has the bandwidth / latency of its reference algorithm (ncclTopoTuneModel):
+  // apply the same size corrections, so that they tie exactly.
+  if (algorithm == NCCL_ALGO_BINE) algorithm = coll == ncclFuncAllReduce ? NCCL_ALGO_TREE : NCCL_ALGO_RING;
   int logSize = log2i(nBytes>>6);
   if (algorithm == NCCL_ALGO_TREE && coll == ncclFuncAllReduce && logSize >= 0 && logSize < 23) bw *= treeCorrectionFactor[protocol][logSize];
   if (algorithm == NCCL_ALGO_NVLS_TREE && coll == ncclFuncAllReduce && logSize >= 0 && logSize < 24 && comm->minCompCap >= 100 && comm->cpuArch == NCCL_TOPO_CPU_ARCH_X86) bw *= treeCorrectionFactor[protocol][logSize];
