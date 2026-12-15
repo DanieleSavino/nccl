@@ -2074,7 +2074,7 @@ static ncclResult_t topoGetAlgoInfo(
       const struct ncclBine& b0 = comm->channels[0].bine;
       const ncclBineKernel_t k0 = bineKernelFor(info->func, b0.variant, b0.bufferManagement, info->protocol,
                                                 comm->bineHost.S, comm->bineHost.hier.ok, (int64_t)nBytes);
-      if (k0 != BINE_KERNEL_BC_HIER && k0 != BINE_KERNEL_RD_HIER) nc = baseNc;
+      if (info->protocol != NCCL_PROTO_SIMPLE || (k0 != BINE_KERNEL_BC_HIER && k0 != BINE_KERNEL_RD_HIER)) nc = baseNc;
     }
   }
   info->nMaxChannels = nc;

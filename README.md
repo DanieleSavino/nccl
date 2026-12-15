@@ -1,6 +1,9 @@
-<p align="center">
-  <img src="docs/images/hlc_logo.png" alt="HLC Lab" width="240">
-</p>
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/images/hlc_logo.png" alt="HLC Lab" height="90"></td>
+    <td align="center"><img src="docs/images/sapienza_logo.png" alt="Sapienza Università di Roma" height="90"></td>
+  </tr>
+</table>
 
 # NCCL with Bine collectives
 
@@ -32,7 +35,7 @@ Everything is selected with `NCCL_ALGO=BINE`. NCCL's tuner does not choose Bine 
 - **Pipelining** of the butterfly steps in LL (`NCCL_BINE_PIPELINE`), channel rotation on one node (`NCCL_BINE_ROTATE`), local NIC choice for Bine links (`NCCL_BINE_LOCAL_NIC`), thread count (`NCCL_BINE_AR_NTHREADS`).
 - **Broadcast / Reduce** (`NCCL_BINE_ROOTED`, `NCCL_BINE_ROOTED_MIN`, `NCCL_BINE_FUSED`): the flat tree is used for small calls and the multi-lane kernel above a size (1 MB SIMPLE, 128 KB / 512 KB LL), with a fused one-operation-per-chunk version of the flat tree (`NCCL_BINE_FUSED`).
 
-The full list of environment variables, with the values, defaults and which collective each one reaches, is in [`tuning/KNOBS.md`](../tuning/KNOBS.md) of the parent `unitccl` repository.
+The full list of environment variables, with the values, defaults and which collective each one reaches, is in [`KNOBS.md`](KNOBS.md).
 
 Where the code is (all under `src/`): `device/{all_reduce,all_gather,reduce_scatter,broadcast,reduce}.h` and `device/bine_hier_intra.h`, `device/bine_wave.h` for the kernels; `include/bine_helper.h` and `include/bine_host.h` for the schedules and the kernel selection; `graph/connect.cc` for setup and the environment variables; `transport/generic.cc` for the peers each rank connects to; `proxy.cc` for the matching proxy operations (their counts must equal what the kernels do); `enqueue.cc` for launch.
 
