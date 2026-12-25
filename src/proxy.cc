@@ -853,7 +853,7 @@ static ncclResult_t SaveProxyBineAgButterfly(struct ncclComm* comm, struct ncclC
                                              struct ncclProxyOp* op, bool* justInquire,
                                              int chunkSteps) {
   const struct ncclBineTables& t = bineChanTables(comm, channel->id);
-  const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
+  const ncclBineBufferManagement_t buffMan = bineCfgBm(op->bineCfg);
   const int steps = channel->bine.nDoublingSteps;
   const int nRanks = comm->nRanks;
   const int rank = comm->rank;
@@ -929,7 +929,7 @@ static ncclResult_t SaveProxyBineRsButterfly(struct ncclComm* comm, struct ncclC
                                              struct ncclProxyOp* op, bool* justInquire,
                                              int chunkSteps) {
   const struct ncclBineTables& t = bineChanTables(comm, channel->id);
-  const ncclBineBufferManagement_t buffMan = channel->bine.bufferManagement;
+  const ncclBineBufferManagement_t buffMan = bineCfgBm(op->bineCfg);
   const int steps = channel->bine.nDoublingSteps;
   const int nRanks = comm->nRanks;
   const int rank = comm->rank;
@@ -1084,7 +1084,7 @@ static ncclResult_t SaveProxyBineArHier(struct ncclComm* comm, struct ncclChanne
   const int64_t len = bineHierSegLen(hg, channelCount, h.localIdx);
   if (h.S == 0 || len == 0) return ncclSuccess;
   const long rdOps = (long)((len + (int64_t)op->bineChunkCount - 1) / (int64_t)op->bineChunkCount);
-  if (channel->bine.bufferManagement == PERMUTATION) {
+  if (bineCfgBm(op->bineCfg) == PERMUTATION) {
     int children[BINE_AR_MAX_FAN], nChildren, parent;
     ncclBineHierTreeNeighbors(h, channel->id, children, &nChildren, &parent);
     for (int i = 0; i < nChildren; ++i) {
@@ -1097,7 +1097,7 @@ static ncclResult_t SaveProxyBineArHier(struct ncclComm* comm, struct ncclChanne
     }
     return ncclSuccess;
   }
-  const bool rd = (channel->bine.bufferManagement == BLOCK_BY_BLOCK);
+  const bool rd = (bineCfgBm(op->bineCfg) == BLOCK_BY_BLOCK);
   const BineArGeom g = bineArGeom(len, (int64_t)op->bineChunkCount, op->bineEltSize, 1 << h.S);
   for (int s = 0; s < h.S; ++s) {
     const long n = rd ? rdOps : 2L * g.nLoops * bineArPieces(g, 1 << s);
@@ -1123,7 +1123,7 @@ static ncclResult_t SaveProxyBineAgRsHier(struct ncclComm* comm, struct ncclChan
   const long nCh = (long)bineAgHierChunks((int64_t)op->bineChannelCount, (int64_t)op->bineChunkCount);
   if (nCh == 0) return ncclSuccess;                   // kernel returns early too
   const int nNodes = 1 << h.S;
-  if (h.S > 0 && channel->bine.bufferManagement == PERMUTATION) {
+  if (h.S > 0 && bineCfgBm(op->bineCfg) == PERMUTATION) {
     int childNode[BINE_AR_MAX_FAN], nChildren, parentNode;
     ncclBineHierTreeNodes(h, channel->id, childNode, &nChildren, &parentNode);
     const int root = ncclBineHierTreeRoot(h, channel->id);
@@ -1195,7 +1195,7 @@ static ncclResult_t SaveProxyBineAgPat(struct ncclComm* comm, struct ncclChannel
          op->bineSlotElems);
   const int myIdx = bineSendIndex(t.index, rank, S);
   auto partnerOf = [&](int d, int* r, int* s) { *r = *s = bineSendPartner(t.partners, rank, d, S); };
-  switch (channel->bine.bufferManagement) {
+  switch (bineCfgBm(op->bineCfg)) {
   case PERMUTATION: {                                  // final permutation is local
     BineAGPermutationAlgorithm algo(g, myIdx);
     return bineRegPat(comm, channel, op, justInquire, algo, S, partnerOf);
@@ -1227,9 +1227,9 @@ static ncclResult_t SaveProxyBine(struct ncclComm* comm, struct ncclChannel* cha
   const struct ncclBineTables& t = comm->bineHost;
   if (comm->nRanks <= 1) return ncclSuccess;
   const ncclFunc_t coll = static_cast<ncclFunc_t>(op->coll);
-  const ncclBineVariant_t var = channel->bine.variant;
-  const ncclBineBufferManagement_t bm = channel->bine.bufferManagement;
-  const ncclBineKernel_t k = bineKernelFor(coll, var, bm, op->protocol, t.S, t.hier.ok,
+  const ncclBineVariant_t var = bineCfgVariant(op->bineCfg);
+  const ncclBineBufferManagement_t bm = bineCfgBm(op->bineCfg);
+  const ncclBineKernel_t k = bineKernelForCfg(coll, op->bineCfg, op->protocol, t.S, t.hier.ok,
                                            (int64_t)op->bineCount * op->bineEltSize);
   const int savedNsteps = op->nsteps;
   const int chunkSteps = op->chunkSteps > 0 ? op->chunkSteps : 1;

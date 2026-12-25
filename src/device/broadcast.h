@@ -300,7 +300,7 @@ __device__ __forceinline__ bool bineBcastHier(int proto, struct ncclDevWorkColl 
   const ncclBine *bine = &ncclShmem.channel.bine;
   ssize_t cnt, off, chCnt, chunk;
   ncclCollCbdPart(work, ncclShmem.channelId, proto, eltSize, &cnt, &off, &chCnt, &chunk);
-  return bineKernelFor(ncclFuncBroadcast, bine->variant, bine->bufferManagement, proto,
+  return bineKernelForCfg(ncclFuncBroadcast, (uint8_t)work->bineCfg, proto,
                        bine->nDoublingSteps, bine->hierOk, (int64_t)cnt * eltSize) == BINE_KERNEL_BC_HIER;
 }
 

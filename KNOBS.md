@@ -5,6 +5,7 @@ Broadcast to scatterv + allgatherv and never reaches Bine.
 
 | Variable | Values (default first) | Applies to | What it does |
 |---|---|---|---|
+| `NCCL_BINE_TUNER` | unset / `1` = built-in table, `0` = off, path = table file | all | Measured tuner. Without `NCCL_ALGO` set it picks, per call (collective, size, nodes, GPUs per node), NCCL's own algorithm or Bine, and for Bine the protocol, variant and buffer management. Steps aside if `NCCL_BINE_VARIANT`, `_BUFFER_MANAGEMENT`, `_ROOTED` or `_ROOTED_MIN` is set. Needs a power-of-two number of nodes with the same number of GPUs on each. Must be the same on every rank. Table: `tuning/tuner/fit.py`. See the choices with `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=TUNING` |
 | `NCCL_BINE_VARIANT` | unset = auto (HIER+SEND on several multi-GPU nodes, BUTTERFLY+BBB on one node), `TREE`, `BUTTERFLY`, `PAT`, `HIER` | all | Algorithm family. Broadcast / Reduce only have the multi-lane kernel under `HIER` |
 | `NCCL_BINE_BUFFER_MANAGEMENT` | `SEND`, `BLOCK_BY_BLOCK`, `PERMUTATION`, `DOUBLE_SEND` | AllReduce, AllGather, ReduceScatter | Butterfly buffer scheme |
 | `NCCL_BINE_ROOTED` | `AUTO`, `FLAT`, `HIER` | Broadcast, Reduce (variant `HIER`) | `AUTO`: flat tree below a size, multi-lane above. `FLAT`: always the flat tree. `HIER`: always multi-lane |

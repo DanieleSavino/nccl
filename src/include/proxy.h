@@ -101,6 +101,7 @@ struct ncclProxyOp {
   int nChannels;
   int nPeers;
 
+  uint8_t bineCfg;     // this call's Bine configuration (bine_tuner.h)
   size_t bineCount;
   size_t bineChannelOffset;
   size_t bineChannelCount;

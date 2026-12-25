@@ -336,6 +336,7 @@ ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
     devWork.redOpArgIsPtr = task->opDev.scalarArgIsPtr;
     devWork.oneNode = (comm->nNodes == 1);
     devWork.isOneRPN = comm->isOneRPN;
+    devWork.bineCfg = task->bineCfg;
     devWork.netRegUsed = devWork.regUsed = 0;
     devWork.profilerEnabled = ncclProfilerPluginLoaded() && (task->eActivationMask & ncclProfileKernelCh);
     if (task->regBufType & NCCL_NET_REG_BUFFER)
@@ -464,6 +465,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         struct ncclTaskColl* next = aggBeg->next;
         aggBeg->algorithm = agg.algorithm;
         aggBeg->protocol = agg.protocol;
+        aggBeg->bineCfg = agg.bineCfg;
         if (aggBeg->protocol == NCCL_PROTO_LL) aggBeg->trafficBytes *= 4;
         aggBeg->nMaxChannels = agg.nMaxChannels;
         aggBeg->nWarps = agg.nWarps;
@@ -498,7 +500,15 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
     bool regNeedConnect = true;
     ncclRegisterCollNvlsBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
 
-    if (comm->runtimeConn && comm->initAlgoChannels[task->algorithm] == false) {
+    // INFO: [HLC] Bine connects per (collective, configuration), the tuner may use several.
+    if (comm->runtimeConn && task->algorithm == NCCL_ALGO_BINE) {
+      const uint32_t bit = 1u << task->bineCfg;
+      if (!((comm->bineConnDone[task->func] | comm->bineConnPending[task->func]) & bit)) {
+        comm->bineConnPending[task->func] |= bit;
+        algoNeedConnect[NCCL_ALGO_BINE] = true;
+        *needConnect = true;
+      }
+    } else if (comm->runtimeConn && comm->initAlgoChannels[task->algorithm] == false) {
       if (task->algorithm == NCCL_ALGO_NVLS_TREE && comm->initAlgoChannels[NCCL_ALGO_NVLS] == false && regNeedConnect == true) {
         comm->initAlgoChannels[NCCL_ALGO_NVLS] = true;
         algoNeedConnect[NCCL_ALGO_NVLS] = true;
@@ -784,6 +794,7 @@ static ncclResult_t scheduleCollTasksToPlan(
           size_t cnt, off, chCnt, chunk;
           ncclCollCbdPart(devWork, c, task->protocol, (int)elementSize,
                           &cnt, &off, &chCnt, &chunk);
+          proxyOp->bineCfg           = task->bineCfg;
           proxyOp->bineCount         = cnt;
           proxyOp->bineChannelOffset = off;
           proxyOp->bineChannelCount  = chCnt;
@@ -816,9 +827,13 @@ static ncclResult_t scheduleCollTasksToPlan(
     plan->groupApiEventHandle = task->groupApiEventHandle;
 
     if (comm->rank == 0) {
-      INFO(NCCL_TUNING, "%s: %ld Bytes -> Algo %s proto %s channel{Lo..Hi}={%d..%d}",
+      const bool isBine = task->algorithm == NCCL_ALGO_BINE;
+      INFO(NCCL_TUNING, "%s: %ld Bytes -> Algo %s proto %s channel{Lo..Hi}={%d..%d}%s%s%s%s%s",
         ncclFuncToString(task->func), task->count * ncclTypeSize(task->datatype), ncclAlgoToString(task->algorithm),
-        ncclProtoToString(task->protocol), devWork->channelLo, devWork->channelHi);
+        ncclProtoToString(task->protocol), devWork->channelLo, devWork->channelHi,
+        isBine ? " Bine " : "", isBine ? ncclBineVariantToString(bineCfgVariant(task->bineCfg)) : "",
+        isBine ? "+" : "", isBine ? ncclBineBufferManagementToString(bineCfgBm(task->bineCfg)) : "",
+        isBine && (task->bineCfg & BINE_CFG_FORCE) ? " multi-lane" : "");
 
       if (task->isCollnet) {
         TRACE(NCCL_COLL, "Collective %s(%s, %s, %s, %s) count=%ld devFuncId=%d channel{Lo..Hi}={%d..%d} count=%ld chunkCount=%d",
@@ -1924,6 +1939,31 @@ static void initCollCostTable(float** collCostTable) {
   }
 }
 
+// INFO: [HLC] Bine's cost from measurements (bine_tuner.h): the measured ratio Bine / NCCL times the
+// time NCCL's model gives its own best choice, so Bine is selected exactly where it was measured
+// faster. BINE_TUNER_MARGIN keeps NCCL's algorithm on near ties. If only Bine is enabled
+// (NCCL_ALGO=BINE), its reference model stands in and the ratios still order the protocols.
+// Without tuner data for the call the costs stay as they were (Bine ties with its reference).
+#define BINE_TUNER_MARGIN 1.03f
+static void bineTunerCosts(struct ncclComm* comm, int func, size_t nBytes, float (*table)[NCCL_NUM_PROTOCOLS]) {
+  if (!comm->bineTuner.active || func >= NCCL_NUM_FUNCTIONS) return;
+  float ref = -1.0f, own = -1.0f, ratio[NCCL_NUM_PROTOCOLS];
+  bool any = false;
+  auto lower = [](float* m, float t) { if (t >= 0.0f && (*m < 0.0f || t < *m)) *m = t; };
+  for (int a = 0; a < NCCL_NUM_ALGORITHMS; a++)
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) lower(a == NCCL_ALGO_BINE ? &own : &ref, table[a][p]);
+  if (ref < 0.0f) ref = own;
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
+    uint8_t cfg;
+    ncclBineTunerLookup(&comm->bineTuner, func, p, nBytes, &cfg, &ratio[p]);
+    if (table[NCCL_ALGO_BINE][p] < 0.0f) ratio[p] = -1.0f;      // disabled
+    any = any || ratio[p] > 0.0f;
+  }
+  if (!any) return;
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++)
+    table[NCCL_ALGO_BINE][p] = ratio[p] > 0.0f ? ref * ratio[p] * BINE_TUNER_MARGIN : NCCL_ALGO_PROTO_IGNORE;
+}
+
 // numPipeOps: number of pipelined ops. Can be greater than 1 in aggregation mode. Used to adjust latency.
 static ncclResult_t updateCollCostTable(
     struct ncclComm* comm, struct ncclTaskColl* info, size_t nBytes,
@@ -1958,6 +1998,7 @@ static ncclResult_t updateCollCostTable(
       }
     }
   }
+  bineTunerCosts(comm, info->func, nBytes, table);
 
   return ncclSuccess;
 }
@@ -1985,6 +2026,13 @@ static ncclResult_t topoGetAlgoInfo(
   info->algorithm = algorithm;
   info->protocol = protocol;
   float time = minTime;
+
+  // INFO: [HLC] The Bine kernel of this call: the tuner's for this size, else the communicator's.
+  info->bineCfg = comm->bineCfg;
+  if (algorithm == NCCL_ALGO_BINE && protocol != NCCL_PROTO_UNDEF) {
+    float ratio;
+    ncclBineTunerLookup(&comm->bineTuner, info->func, protocol, nBytes, &info->bineCfg, &ratio);
+  }
 
   // Yes, we are first assigning and then testing if protocol is sane, but that's OK in this case.
   // coverity[check_after_sink]
@@ -2054,10 +2102,10 @@ static ncclResult_t topoGetAlgoInfo(
     // Ring / Tree), > 0 = that many threads, all threads when < 0. Default 0.
     // The tree kernels (TREE, HIER + PERMUTATION) split the block at a point that is only warp
     // aligned for the full thread count: they always get all threads (as NCCL's Tree does).
-    const struct ncclBine& b = comm->channels[0].bine;
+    const ncclBineVariant_t var = bineCfgVariant(info->bineCfg);
     // The PAT AllGather kernel hangs with fewer threads too.
-    const bool treeKernel = b.variant == TREE || (b.variant == HIER && b.bufferManagement == PERMUTATION) ||
-                            (b.variant == PAT && info->func == ncclFuncAllGather);
+    const bool treeKernel = var == TREE || (var == HIER && bineCfgBm(info->bineCfg) == PERMUTATION) ||
+                            (var == PAT && info->func == ncclFuncAllGather);
     int arNt = -1;
     if (!treeKernel && info->func == ncclFuncAllReduce) arNt = (int)ncclParamBineArNthreads();
     if (!treeKernel && (info->func == ncclFuncAllGather || info->func == ncclFuncReduceScatter))
@@ -2071,9 +2119,8 @@ static ncclResult_t topoGetAlgoInfo(
     // the other collectives measured worse with them.
     const int baseNc = comm->bineBaseChannels;
     if (baseNc > 0 && nc > baseNc) {
-      const struct ncclBine& b0 = comm->channels[0].bine;
-      const ncclBineKernel_t k0 = bineKernelFor(info->func, b0.variant, b0.bufferManagement, info->protocol,
-                                                comm->bineHost.S, comm->bineHost.hier.ok, (int64_t)nBytes);
+      const ncclBineKernel_t k0 = bineKernelForCfg(info->func, info->bineCfg, info->protocol, comm->bineHost.S,
+                                                comm->bineHost.hier.ok, (int64_t)nBytes);
       if (info->protocol != NCCL_PROTO_SIMPLE || (k0 != BINE_KERNEL_BC_HIER && k0 != BINE_KERNEL_RD_HIER)) nc = baseNc;
     }
   }
@@ -2217,8 +2264,7 @@ static ncclResult_t calcCollChunking(
   // The multi-lane Broadcast / Reduce kernels need the same.
   bool bineRootedHier = false;
   if (info->algorithm == NCCL_ALGO_BINE && (info->func == ncclFuncBroadcast || info->func == ncclFuncReduce)) {
-    const struct ncclBine& b0 = comm->channels[0].bine;
-    const ncclBineKernel_t k0 = bineKernelFor(info->func, b0.variant, b0.bufferManagement, info->protocol,
+    const ncclBineKernel_t k0 = bineKernelForCfg(info->func, info->bineCfg, info->protocol,
                                               comm->bineHost.S, comm->bineHost.hier.ok,
                                               (int64_t)info->count * ncclTypeSize(info->datatype));
     bineRootedHier = (k0 == BINE_KERNEL_BC_HIER || k0 == BINE_KERNEL_RD_HIER);
@@ -2472,15 +2518,14 @@ static ncclResult_t calcCollChunking(
   {
     // INFO: [HLC] Peers of the kernel SaveProxyBine registers for (channel 0; the other
     // channels only rotate the tree root, which does not change the count).
-    const struct ncclBine& b = comm->channels[0].bine;
     const ncclFunc_t coll = (ncclFunc_t)proxyOp->coll;
-    const ncclBineKernel_t k = bineKernelFor(coll, b.variant, b.bufferManagement,
+    const ncclBineKernel_t k = bineKernelForCfg(coll, info->bineCfg,
                                              proxyOp->protocol, comm->bineHost.S,
                                              comm->bineHost.hier.ok);
     int nPeers = 2 * comm->bineHost.S;                  // rooted: one tree, up to S neighbours
     if (k != BINE_KERNEL_ROOTED && k != BINE_KERNEL_NONE) {
       std::vector<int> peers;
-      bineKernelPeers(comm->bineHost, comm->rank, 0, coll, k, b.bufferManagement, peers);
+      bineKernelPeers(comm->bineHost, comm->rank, 0, coll, k, bineCfgBm(info->bineCfg), peers);
       nPeers = (int)peers.size();
     }
     proxyOp->nPeers = std::max(1, nPeers);

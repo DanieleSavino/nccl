@@ -1098,7 +1098,7 @@ __device__ __forceinline__ void runBineRsHier(int tid, int nthreads, ncclDevWork
   }
   // 2. inter-node lane reduce-scatter
   bool finalInSend;
-  if (bine->bufferManagement == PERMUTATION) {
+  if (bineCfgBm((uint8_t)work->bineCfg) == PERMUTATION) {
     finalInSend = bineRsHierTree<T, RedOp, Proto>(tid, nthreads, work, h, count, gridOffset,
                                                   channelCount, chunkCount, /*fromOutput=*/intra);
     if (finalInSend) bineRsHierBarrier(nthreads);
@@ -1575,7 +1575,7 @@ struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_COLLNET_DIRECT, NC
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineReduceScatter(int tid, int nthreads, ncclDevWorkColl *work) {
   const ncclBine *bine = &ncclShmem.channel.bine;
-  switch (bineKernelFor(ncclFuncReduceScatter, bine->variant, bine->bufferManagement, Proto::Id,
+  switch (bineKernelForCfg(ncclFuncReduceScatter, (uint8_t)work->bineCfg, Proto::Id,
                         bine->nDoublingSteps, bine->hierOk)) {
   case BINE_KERNEL_TREE:
     runBineTree<T, RedOp, Proto>(tid, nthreads, work);
@@ -1584,7 +1584,7 @@ __device__ __forceinline__ void runBineReduceScatter(int tid, int nthreads, nccl
     runBineRsHier<T, RedOp, Proto>(tid, nthreads, work);
     break;
   case BINE_KERNEL_BUTTERFLY:
-    switch (bine->bufferManagement) {
+    switch (bineCfgBm((uint8_t)work->bineCfg)) {
     case BLOCK_BY_BLOCK: runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work); break;
     case PERMUTATION:    runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);  break;
     case DOUBLE_SEND:    runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);   break;

@@ -67,6 +67,7 @@ Broadcast and Reduce (time in us, 32 GPUs, Bine default vs NCCL's best; `NCCL_AL
 
 **Crossovers**
 - Bine wins from about 256 KB to 16 MB at 2 or more nodes (Broadcast 1.2x-2.5x, Reduce 1.6x-3.5x faster than NCCL); for AllReduce / AllGather / ReduceScatter the win is at 32 or more ranks around 64 KB to 4 MB.
+- At 64 GPUs: Broadcast is up to 2.7x faster than NCCL at 1 MB, Reduce up to 2.3x faster at 4-16 MB and still ahead at 64 MB (3452 vs 3938 us).
 - NCCL's Ring is faster below about 16 KB (LL latency) and at 64 MB and above, where the NICs limit Bine; on one node Ring wins at every size for Broadcast / Reduce and by 1.2-2x in LL for the others.
 - Broadcast / Reduce switch from the flat tree to the multi-lane kernel at 1 MB (SIMPLE), 128 KB (LL Broadcast) and 512 KB (LL Reduce).
 - Broadcast / Reduce multi-lane vs flat: SIMPLE multi-lane is better from about 1 MB, flat is about 20% better at 256 KB.

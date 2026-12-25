@@ -209,6 +209,7 @@ struct ncclTaskColl {
   int32_t algorithm:8, protocol:8;
   uint32_t isCollnet:1, isNvls:1, isSymLast:1;
   uint32_t devFuncId:29;
+  uint8_t bineCfg;   // INFO: [HLC] Bine configuration of this call (bine_tuner.h)
   int regBufType;
   // number of elements in planner->ipcMemQueue associated with this collective
   int nCleanupQueueElts;
@@ -551,6 +552,12 @@ struct ncclComm {
   // bineHost itself); see ncclBineInit and bineChanTables() in proxy.cc / transport.
   struct ncclBineTables bineHostRot[2];
   bool bineRotate;
+  // INFO: [HLC] configuration of calls the tuner does not decide, and the tuner (bine_tuner.h)
+  uint8_t bineCfg;
+  struct ncclBineTuner bineTuner;
+  // Links are connected per (collective, configuration) at first use: bit mask over the 5-bit cfg.
+  uint32_t bineConnDone[NCCL_NUM_FUNCTIONS];
+  uint32_t bineConnPending[NCCL_NUM_FUNCTIONS];
   int bineBaseChannels;   // channels NCCL would use without the Bine minimum (graph/connect.cc)
   // INFO: [HLC] set while Bine connections are set up with NCCL_BINE_LOCAL_NIC: every GPU uses a
   // NIC local to it instead of the per-channel NIC of the graph (see ncclTopoGetNetDev).

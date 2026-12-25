@@ -1165,7 +1165,7 @@ __device__ __forceinline__ void runBineAgHier(int tid, int nthreads, ncclDevWork
   const T* sendBuf = (const T*)work->sendbuff;
   T* recvBuf = (T*)work->recvbuff;
   const bool inPlace = (sendBuf == recvBuf + (ssize_t)rank * count);
-  const bool tree = (bine->bufferManagement == PERMUTATION);
+  const bool tree = (bineCfgBm((uint8_t)work->bineCfg) == PERMUTATION);
   const bool fuseCopy = !inPlace && h.S > 0 && !tree;
 
   // 0. own block -> recvbuff
@@ -1780,7 +1780,7 @@ template <typename T, typename RedOp, int ProtoId> struct BineAgPatDispatch {
 };
 template <typename T, typename RedOp> struct BineAgPatDispatch<T, RedOp, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ static void run(int tid, int nthreads, ncclDevWorkColl* work) {
-    switch (ncclShmem.channel.bine.bufferManagement) {
+    switch (bineCfgBm((uint8_t)work->bineCfg)) {
     case BLOCK_BY_BLOCK: runBineBlockByBlockPat<T, RedOp>(tid, nthreads, work); break;
     case PERMUTATION:    runBinePermutationPat<T, RedOp>(tid, nthreads, work);  break;
     case DOUBLE_SEND:    runBineDoubleSendPat<T, RedOp>(tid, nthreads, work);   break;
@@ -1795,7 +1795,7 @@ template <typename T, typename RedOp> struct BineAgPatDispatch<T, RedOp, NCCL_PR
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineAllGather(int tid, int nthreads, ncclDevWorkColl *work) {
   const ncclBine *bine = &ncclShmem.channel.bine;
-  switch (bineKernelFor(ncclFuncAllGather, bine->variant, bine->bufferManagement, Proto::Id,
+  switch (bineKernelForCfg(ncclFuncAllGather, (uint8_t)work->bineCfg, Proto::Id,
                         bine->nDoublingSteps, bine->hierOk)) {
   case BINE_KERNEL_TREE:
     runBineTree<T, RedOp, Proto>(tid, nthreads, work);
@@ -1807,7 +1807,7 @@ __device__ __forceinline__ void runBineAllGather(int tid, int nthreads, ncclDevW
     runBineAgHier<T, RedOp, Proto>(tid, nthreads, work);
     break;
   case BINE_KERNEL_BUTTERFLY:
-    switch (bine->bufferManagement) {
+    switch (bineCfgBm((uint8_t)work->bineCfg)) {
     case BLOCK_BY_BLOCK: runBineBlockByBlock<T, RedOp, Proto>(tid, nthreads, work); break;
     case PERMUTATION:    runBinePermutation<T, RedOp, Proto>(tid, nthreads, work);  break;
     case DOUBLE_SEND:    runBineDoubleSend<T, RedOp, Proto>(tid, nthreads, work);   break;

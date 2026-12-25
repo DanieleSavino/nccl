@@ -501,6 +501,10 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
            (a == NCCL_ALGO_NVLS && comm->nNodes > 1))) disable = 1;
       // Disable CollNet+Direct if not on an NVSwitch system
       if (nvsCount == 0 && a == NCCL_ALGO_COLLNET_DIRECT) disable = 1;
+      // INFO: [HLC] Bine is never faster on a single node: off there, unless it is the only
+      // algorithm the user left enabled (NCCL_ALGO=BINE).
+      if (comm->nNodes == 1 && a == NCCL_ALGO_BINE)
+        for (int b=0; b<NCCL_NUM_ALGORITHMS; b++) if (b != a && algoEnable[f*NCCL_NUM_ALGORITHMS+b]) disable = 1;
       if (disable) algoEnable[f*NCCL_NUM_ALGORITHMS+a] = 0;
     }
   }

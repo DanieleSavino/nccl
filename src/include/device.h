@@ -9,6 +9,7 @@
 #define NCCL_DEVICE_H_
 
 #include "bine_helper.h"
+#include "bine_tuner.h"
 #include "nccl.h"
 #include "nccl_device/core.h"
 #include "nccl_tuner.h"
@@ -306,7 +307,8 @@ struct alignas(16) ncclDevWorkColl {
   uint32_t redOpArgIsPtr:1, regUsed:1, netRegUsed:1, oneNode:1, direct:2, isOneRPN:1;
   uint32_t profilerEnabled:1;
   uint32_t root;
-  uint8_t pad1[12];  // pad to 16-byte boundary (20 bytes above -> 32)
+  uint32_t bineCfg;  // INFO: [HLC] this call's Bine configuration (bine_tuner.h)
+  uint8_t pad1[8];   // pad to 16-byte boundary (24 bytes above -> 32)
   void* recvbuff;
   void* sendbuff;
   uint64_t pad0;     // pad to 16-byte boundary (16 bytes above -> 32)

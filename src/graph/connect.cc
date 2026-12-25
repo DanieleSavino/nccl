@@ -444,6 +444,9 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
     else if (strcmp(str, "AUTO")) WARN("NCCL_BINE_FUSED=%s unknown (AUTO, ON): using AUTO", str);
   }
 
+  comm->bineCfg = bineCfgMake(variant, bufMgmt);
+  NCCLCHECK(ncclBineTunerInit(comm));
+
   comm->bineRotate = rotate && comm->nNodes == 1 && nRanks == 4 && variant == BUTTERFLY &&
                      bufMgmt != DOUBLE_SEND;
   struct ncclBineTables dRot[2];

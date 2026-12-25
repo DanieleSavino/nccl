@@ -430,9 +430,14 @@ __device__ __forceinline__ void runBineSend(int tid, int nthreads, ncclDevWorkCo
 // Small vectors (NCCL_BINE_VARIANT=BUTTERFLY, NCCL_BINE_BUFFER_MANAGEMENT=BLOCK_BY_BLOCK)
 // ---------------------------------------------------------------------------
 // Recursive doubling over the Bine butterfly (paper Sec. 4.4): S steps, in step j the rank swaps
-// its whole partial vector with the step-j partner (paper step j, |distance| 1, 1, 3, 5, 11, ...)
-// and adds it. log2(p) steps instead of 2*log2(p), every message is contiguous, no
-// redistribution; each rank sends S * n instead of 2 * n * (p-1)/p, so it is for small vectors.
+// its whole partial vector with a partner and adds it. The steps follow the distance-halving Bine
+// butterfly (paper Sec. 3.1, Eq. 4), farthest partner first. In the distance-doubling one
+// (|distance| 1, 1, 3, 5, 11, ...) the two ranks of a pair go on to merge with different groups, so
+// ranks add in different orders and, from 8 ranks up, end with results that differ in the last
+// bits. Distance halving gives all ranks the same summation tree, hence identical bits
+// (tuning/tuner/rcheck.c). Every step sends the whole vector, so the total traffic is the same.
+// log2(p) steps instead of 2*log2(p), every message is contiguous, no redistribution; each rank
+// sends S * n instead of 2 * n * (p-1)/p, so it is for small vectors.
 // Per chunk: send my partial, then recvReduceCopy the partner's into recvbuff. The send copies
 // the data into the connection buffer before returning (Direct=0), so overwriting it right
 // after is safe. Step 0 reads sendbuff (Input: preOp once per contribution), later steps read
@@ -453,7 +458,7 @@ __device__ __forceinline__ void bineArRecDoubling(int tid, int nthreads, ncclDev
       for (int j = 0; j < S; ++j) {
         const int64_t k = t - j;
         if (k < 0 || k >= nChunks) continue;
-        int peer = partner[S - 1 - j];
+        int peer = partner[j];
         const ssize_t off = base + k * chunkCount;
         const int n = (int)min((int64_t)chunkCount, len - k * chunkCount);
         Primitives<T, RedOp, FanAsymmetric<0, 1>, /*Direct=*/0, Proto, 0> prims(
@@ -465,7 +470,7 @@ __device__ __forceinline__ void bineArRecDoubling(int tid, int nthreads, ncclDev
       for (int j = 0; j < S; ++j) {
         const int64_t k = t - j;
         if (k < 0 || k >= nChunks) continue;
-        int peer = partner[S - 1 - j];
+        int peer = partner[j];
         const ssize_t off = base + k * chunkCount;
         const int n = (int)min((int64_t)chunkCount, len - k * chunkCount);
         const bool last = (j == S - 1);
@@ -480,7 +485,7 @@ __device__ __forceinline__ void bineArRecDoubling(int tid, int nthreads, ncclDev
     return;
   }
   for (int j = 0; j < S; ++j) {
-    int peer = partner[S - 1 - j];           // paper step j
+    int peer = partner[j];
     const bool first = !fromOutput && j == 0, last = (j == S - 1);
     {
       Primitives<T, RedOp, FanSymmetric<1>, /*Direct=*/0, Proto, 0> prims(
@@ -567,10 +572,10 @@ __device__ __forceinline__ void runBineHier(int tid, int nthreads, ncclDevWorkCo
   const int64_t len = bineHierSegLen(hg, channelCount, h.localIdx);
   if (h.S > 0 && len > 0) {                  // 2. inter-node, same local index on every node
     const int64_t base = gridOffset + (int64_t)h.localIdx * hg.seg;
-    if (bine->bufferManagement == BLOCK_BY_BLOCK) {
+    if (bineCfgBm((uint8_t)work->bineCfg) == BLOCK_BY_BLOCK) {
       bineArRecDoubling<T, RedOp, Proto>(tid, nthreads, work, h.S, h.partner, base, len,
                                          chunkCount, /*fromOutput=*/intra);
-    } else if (bine->bufferManagement == PERMUTATION) {
+    } else if (bineCfgBm((uint8_t)work->bineCfg) == PERMUTATION) {
       int children[BINE_AR_MAX_FAN], nChildren, parent;
       ncclBineHierTreeNeighbors(h, ncclShmem.channelId, children, &nChildren, &parent);
       bineArTree<T, RedOp, Proto>(tid, nthreads, work, children, nChildren, parent, base, len,
@@ -1295,7 +1300,7 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runBineAllReduce(int tid, int nthreads, ncclDevWorkColl *work) {
   const ncclBine *bine = &ncclShmem.channel.bine;
-  switch (bineKernelFor(ncclFuncAllReduce, bine->variant, bine->bufferManagement, Proto::Id,
+  switch (bineKernelForCfg(ncclFuncAllReduce, (uint8_t)work->bineCfg, Proto::Id,
                         bine->nDoublingSteps, bine->hierOk)) {
   case BINE_KERNEL_TREE:      runBineTree<T, RedOp, Proto>(tid, nthreads, work); break;
   case BINE_KERNEL_BUTTERFLY: runBineSend<T, RedOp, Proto>(tid, nthreads, work); break;

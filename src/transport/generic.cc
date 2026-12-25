@@ -101,8 +101,21 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
   const struct ncclBineTables& t = comm->bineHost;
   if (comm == nullptr || comm->nRanks <= 1 || t.S == 0) return ncclSuccess;
 
-  const ncclBineVariant_t var = comm->channels[0].bine.variant;
-  const ncclBineBufferManagement_t bm = comm->channels[0].bine.bufferManagement;
+  const ncclBineVariant_t var = bineCfgVariant(comm->bineCfg);
+  const ncclBineBufferManagement_t bm = bineCfgBm(comm->bineCfg);
+  // What to connect: with runtime connect the (collective, configuration) pairs ncclPrepareTasks
+  // asked for; else, at init, everything a call may use.
+  uint32_t want[NCCL_NUM_FUNCTIONS];
+  for (int f = 0; f < NCCL_NUM_FUNCTIONS; ++f) {
+    want[f] = comm->bineConnPending[f];
+    if (!comm->runtimeConn) {
+      want[f] = 1u << comm->bineCfg;
+      for (int p = 0; p < NCCL_NUM_PROTOCOLS && comm->bineTuner.active; ++p)
+        for (int i = 0; i < comm->bineTuner.curve[f][p].n; ++i) want[f] |= 1u << comm->bineTuner.curve[f][p].cfg[i];
+    }
+    comm->bineConnPending[f] = 0;
+    comm->bineConnDone[f] |= want[f];
+  }
   static const ncclFunc_t colls[] = { ncclFuncBroadcast, ncclFuncReduce, ncclFuncAllGather,
                                       ncclFuncReduceScatter, ncclFuncAllReduce };
   for (ncclFunc_t coll : colls)
@@ -133,14 +146,19 @@ ncclResult_t ncclTransportBineConnect(struct ncclComm* comm) {
     for (ncclFunc_t coll : colls)
       for (int proto = 0; proto < NCCL_NUM_PROTOCOLS; ++proto) {
         if (comm->bandwidths[coll][NCCL_ALGO_BINE][proto] <= 0.0f) continue;
-        const ncclBineKernel_t k = bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok);
-        if (k != BINE_KERNEL_NONE)
-          bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, k, bm, peers);
-        // Broadcast / Reduce: small calls run the flat tree, large ones the multi-lane kernel
-        const ncclBineKernel_t kSmall = bineKernelFor(coll, var, bm, proto, t.S, t.hier.ok, 0);
-        if (kSmall != k && kSmall != BINE_KERNEL_NONE)
-          bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, kSmall, bm, peers);
+        for (uint8_t cfg = 0; cfg < 32; ++cfg) {
+          if (!(want[coll] >> cfg & 1)) continue;
+          const ncclBineKernel_t k = bineKernelForCfg(coll, cfg, proto, t.S, t.hier.ok);
+          if (k != BINE_KERNEL_NONE)
+            bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, k, bineCfgBm(cfg), peers);
+          // Broadcast / Reduce: small calls run the flat tree, large ones the multi-lane kernel
+          const ncclBineKernel_t kSmall = bineKernelForCfg(coll, cfg, proto, t.S, t.hier.ok, 0);
+          if (kSmall != k && kSmall != BINE_KERNEL_NONE)
+            bineKernelPeers(bineChanTables(comm, c), comm->rank, c, coll, kSmall, bineCfgBm(cfg), peers);
+        }
       }
+    std::sort(peers.begin(), peers.end());
+    peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
     if (peers.empty()) continue;
     NCCLCHECK(ncclTransportP2pConnect(comm, c, (int)peers.size(), peers.data(),
                                       (int)peers.size(), peers.data(), 0));
