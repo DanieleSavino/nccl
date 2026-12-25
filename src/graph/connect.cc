@@ -445,6 +445,15 @@ ncclResult_t ncclBineInit(struct ncclComm* comm) {
   }
 
   comm->bineCfg = bineCfgMake(variant, bufMgmt);
+  // Forced launch parameters (tuning runs). Read per communicator, not through NCCL_PARAM (cached
+  // for the whole process), so one process can compare several settings.
+  auto forced = [](const char* name) -> int {
+    const char* v = ncclGetEnv(name);
+    return v ? std::max(atoi(v), 0) : 0;
+  };
+  comm->bineForceThreads  = forced("NCCL_BINE_NTHREADS");
+  comm->bineForceChannels = forced("NCCL_BINE_NCHANNELS");
+  comm->bineForceChunk    = forced("NCCL_BINE_CHUNKSIZE");
   NCCLCHECK(ncclBineTunerInit(comm));
 
   comm->bineRotate = rotate && comm->nNodes == 1 && nRanks == 4 && variant == BUTTERFLY &&

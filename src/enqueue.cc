@@ -834,6 +834,11 @@ static ncclResult_t scheduleCollTasksToPlan(
         isBine ? " Bine " : "", isBine ? ncclBineVariantToString(bineCfgVariant(task->bineCfg)) : "",
         isBine ? "+" : "", isBine ? ncclBineBufferManagementToString(bineCfgBm(task->bineCfg)) : "",
         isBine && (task->bineCfg & BINE_CFG_FORCE) ? " multi-lane" : "");
+      if (isBine) {
+        const uint32_t grains = devWork->cbd.countMid ? devWork->cbd.chunkGrainsMid : devWork->cbd.chunkGrainsLo;
+        INFO(NCCL_TUNING, "  Bine launch: threads %d channels %d chunk %ld B", task->nWarps*WARP_SIZE,
+             devWork->channelHi - devWork->channelLo + 1, (long)grains*(long)ncclProtoGrainSize(task->protocol));
+      }
 
       if (task->isCollnet) {
         TRACE(NCCL_COLL, "Collective %s(%s, %s, %s, %s) count=%ld devFuncId=%d channel{Lo..Hi}={%d..%d} count=%ld chunkCount=%d",
@@ -2003,6 +2008,24 @@ static ncclResult_t updateCollCostTable(
   return ncclSuccess;
 }
 
+// INFO: [HLC] Threads of a Bine Broadcast / Reduce. Small calls are latency bound and lose 20-30 % to
+// the barriers of a 640-thread block; large ones need the threads to copy (and Reduce to add) fast
+// enough. Limits measured on 2, 4 and 8 nodes x 4 A100 (tuning/cfg in the parent repository); they did not move
+// with the node count.
+static int bineRootedThreads(ncclFunc_t func, int protocol, bool multiLane, size_t nBytes) {
+  const size_t K = 1024;
+  if (protocol == NCCL_PROTO_LL) {
+    if (!multiLane && nBytes <= 2*K) return 128;
+    return nBytes <= (multiLane ? 128*K : 64*K) ? 256 : NCCL_MAX_NTHREADS;
+  }
+  if (protocol == NCCL_PROTO_SIMPLE) {
+    if (multiLane) return nBytes <= 512*K ? 256 : NCCL_MAX_NTHREADS;
+    if (func == ncclFuncBroadcast) return nBytes <= 256*K ? 128 : NCCL_MAX_NTHREADS;
+    return nBytes <= 8*K ? 128 : nBytes <= 128*K ? 256 : NCCL_MAX_NTHREADS;
+  }
+  return NCCL_MAX_NTHREADS;   // LL128: not measured
+}
+
 static ncclResult_t topoGetAlgoInfo(
     struct ncclComm* comm, struct ncclTaskColl* info, size_t nBytes,
     float** collCostTable, ncclSimInfo_t* simInfo
@@ -2114,6 +2137,14 @@ static ncclResult_t topoGetAlgoInfo(
     else if (arNt > 0) nt = std::min(std::max(arNt, 3*WARP_SIZE), NCCL_MAX_NTHREADS);
     // 0: only small messages (where the size threshold above cut the count) run fewer threads
     else if (nt >= comm->maxThreads[info->algorithm][info->protocol]) nt = NCCL_MAX_NTHREADS;
+    const bool rooted = info->func == ncclFuncBroadcast || info->func == ncclFuncReduce;
+    if (rooted) {
+      const ncclBineKernel_t k = bineKernelForCfg(info->func, info->bineCfg, info->protocol, comm->bineHost.S,
+                                                  comm->bineHost.hier.ok, (int64_t)nBytes);
+      nt = bineRootedThreads(info->func, info->protocol, k == BINE_KERNEL_BC_HIER || k == BINE_KERNEL_RD_HIER, nBytes);
+    } else if (info->func == ncclFuncAllReduce && !treeKernel && arNt == 0 && info->protocol == NCCL_PROTO_LL && nBytes <= 64*1024) {
+      nt = std::min(nt, 256);   // the size-scaled count above is back at 640 from 4 KB on: 10-15 % slower
+    }
     // Channels: the extra ones (NCCL_BINE_MIN_NCHANNELS, graph/connect.cc) are only for the
     // multi-lane Broadcast / Reduce in SIMPLE, which gained from 32 channels at large sizes; LL and
     // the other collectives measured worse with them.
@@ -2123,6 +2154,12 @@ static ncclResult_t topoGetAlgoInfo(
                                                 comm->bineHost.hier.ok, (int64_t)nBytes);
       if (info->protocol != NCCL_PROTO_SIMPLE || (k0 != BINE_KERNEL_BC_HIER && k0 != BINE_KERNEL_RD_HIER)) nc = baseNc;
     }
+    // Forced values (NCCL_BINE_NTHREADS / _NCHANNELS). Threads: whole warps, at least 2 (the
+    // multi-lane kernels split them in a send and a receive half); not for the tree kernels above
+    // (Broadcast / Reduce never run those, whatever the variant says).
+    if (comm->bineForceThreads > 0 && (rooted || !treeKernel))
+      nt = std::min(std::max(comm->bineForceThreads / WARP_SIZE, 2) * WARP_SIZE, NCCL_MAX_NTHREADS);
+    if (comm->bineForceChannels > 0) nc = std::min(comm->bineForceChannels, comm->nChannels);
   }
   info->nMaxChannels = nc;
   info->nWarps = nt/WARP_SIZE;
@@ -2334,6 +2371,11 @@ static ncclResult_t calcCollChunking(
     while (desiredChunksPerChannel > 0 && availableChunksPerChannel < desiredChunksPerChannel && chunkSize > safeMinChunkSize)
     {
       chunkSize /= 2;
+      availableChunksPerChannel = computeChunksPerChannel(chunkSize);
+    }
+    // Forced chunk (NCCL_BINE_CHUNKSIZE), at most what one FIFO step holds.
+    if (comm->bineForceChunk > 0) {
+      chunkSize = std::min(std::max(comm->bineForceChunk, 1024), bufferMaxChunkSize);
       availableChunksPerChannel = computeChunksPerChannel(chunkSize);
     }
     bineChunksPerLoop = std::max(availableChunksPerChannel, 1);

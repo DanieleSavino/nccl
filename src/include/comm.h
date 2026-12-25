@@ -558,6 +558,9 @@ struct ncclComm {
   // Links are connected per (collective, configuration) at first use: bit mask over the 5-bit cfg.
   uint32_t bineConnDone[NCCL_NUM_FUNCTIONS];
   uint32_t bineConnPending[NCCL_NUM_FUNCTIONS];
+  // Forced launch parameters of every Bine call on this communicator, 0 = not forced
+  // (NCCL_BINE_NTHREADS / _NCHANNELS / _CHUNKSIZE, read in ncclBineInit; used in enqueue.cc).
+  int bineForceThreads, bineForceChannels, bineForceChunk;
   int bineBaseChannels;   // channels NCCL would use without the Bine minimum (graph/connect.cc)
   // INFO: [HLC] set while Bine connections are set up with NCCL_BINE_LOCAL_NIC: every GPU uses a
   // NIC local to it instead of the per-channel NIC of the graph (see ncclTopoGetNetDev).

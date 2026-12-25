@@ -16,6 +16,9 @@ Broadcast to scatterv + allgatherv and never reaches Bine.
 | `NCCL_BINE_PIPELINE` | mask, default 15 | butterflies | Which butterflies overlap steps in LL / LL128 |
 | `NCCL_BINE_ROTATE` | `1`, `0` | one node, 4 GPUs | Rotate the butterfly per channel |
 | `NCCL_BINE_AR_NTHREADS` | auto | AllReduce | Thread count |
+| `NCCL_BINE_NTHREADS` | `0` = by size, N | all but the tree kernels (`TREE`, `HIER` + `PERMUTATION`) and `PAT` AllGather | Forces the GPU threads of every Bine call (whole warps, 64 to 640). By size: Broadcast / Reduce run 128 or 256 threads for small messages and 640 above 64 KB to 512 KB, depending on kernel and protocol (`bineRootedThreads`, `src/enqueue.cc`); LL AllReduce at most 256 up to 64 KB. `640` gives the old Broadcast / Reduce behaviour |
+| `NCCL_BINE_NCHANNELS` | `0` = by size, N | all | Forces the channel count, at most the channels of the communicator. For tuning runs |
+| `NCCL_BINE_CHUNKSIZE` | `0` = by size, bytes | all | Forces the chunk size (at least 1024, at most what the protocol's buffer allows). For tuning runs |
 
 ## Configs worth keeping
 - **Default**: nothing set besides `NCCL_ALGO=BINE`. Best choice in all runs for Bine.
