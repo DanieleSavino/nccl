@@ -13,7 +13,6 @@ Three experimental protocols next to NCCL's LL, LL128 and SIMPLE, and everything
 
 - **LL6 works.** It is 1.2 to 1.4x faster than LL where LL is limited by bandwidth (AllReduce from about 1 MB, Broadcast from 16 KB with Ring), for Ring, Tree and Bine alike. Against the best of all other options the gain is smaller: 1.05 to 1.2x at most sizes from 32 KB to 2 MB in AllReduce, nothing at 4 MB.
 - **GPU send buffers help only NCCL's Tree on Leonardo**: 1.5 to 1.8x from 1 MB. Ring gains up to 1.1x, Bine nothing, and small messages get slower for everybody (Ring 2x).
-- **Next: MeluXina**, where LL is much slower than on Leonardo ([what to run](#testing-on-meluxina)).
 
 ## Using them
 
@@ -248,7 +247,7 @@ GLL changes two things: where the buffer is, and who checks that a chunk is comp
 A possible explanation, **not tested**: one channel runs on one group of GPU threads, and in Tree such a group feeds up to three network connections (parent and two children). Ring has one per group and Bine spreads its sends over 8 or more channels. The limit would then be how fast one group writes to CPU memory. If so, Bine should gain with few channels, and the Bine tree on more nodes, since its root sends to 2 nodes out of 4, 3 out of 8 and 4 out of 16.
 
 <details>
-<summary>LL today / CPU buffer with signal / GPU buffer, five algorithms (µs, medians of 8 timings)</summary>
+<summary>LL / CPU buffer with signal / GPU buffer, five algorithms (µs, medians of 8 timings)</summary>
 
 | Size | Ring | Tree | Bine recursive doubling | Bine flat tree | Bine multi-lane tree |
 |---|---|---|---|---|---|
@@ -269,43 +268,6 @@ A possible explanation, **not tested**: one channel runs on one group of GPU thr
 | 16 MB | 1748 / 1699 / 1650 | 2845 / 2758 / 1638 | 2529 / 2669 / 2600 | 2922 / 3092 / 3107 | 2203 / 2196 / 2199 |
 
 </details>
-
-## Testing on MeluXina
-
-In the earlier runs LL was far slower on MeluXina than on Leonardo: SIMPLE overtakes it between 16 and 256 KB with Bine (about 2 MB on Leonardo), and Ring with LL needs 30.5 ms for 64 MB on 64 GPUs, against 7.5 ms on Leonardo. The cause is not known. If it is the path from the GPU to CPU memory, GLL should help there, Ring and Tree probably more than Bine. If LL is slow for another reason, LL6 may still help and GLL will not.
-
-**1. Is GPUDirect used?** Without it GLL has no GPU buffer. `NCCL_DEBUG=INFO` must show `via NET/IB/.../GDRDMA` for the connections in both directions.
-
-**2. Data check** before any timing, for each protocol (`#wrong` must be 0):
-
-```shell
-NCCL_PROTO=GLL6 NCCL_ALGO=TREE ./all_reduce_perf -b 8 -e 32M -f 2 -w 1 -n 5 -c 1
-```
-
-**3. Timing.** Run all the options below in turn on the same nodes, at least 3 rounds:
-
-```shell
-for r in 1 2 3; do for proto in LL GLL LL6 GLL6 SIMPLE; do
-  NCCL_PROTO=$proto NCCL_ALGO=RING ./all_reduce_perf -b 1K -e 64M -f 2 -w 100 -n 50 -c 0
-done; done
-```
-
-| Option | Settings |
-|---|---|
-| Ring, Tree | `NCCL_ALGO=RING`, `NCCL_ALGO=TREE` |
-| Bine multi-lane recursive doubling | `NCCL_ALGO=BINE NCCL_BINE_VARIANT=HIER NCCL_BINE_BUFFER_MANAGEMENT=BLOCK_BY_BLOCK` |
-| Bine multi-lane butterfly | `NCCL_ALGO=BINE NCCL_BINE_VARIANT=HIER NCCL_BINE_BUFFER_MANAGEMENT=SEND` |
-| Bine multi-lane tree | `NCCL_ALGO=BINE NCCL_BINE_VARIANT=HIER NCCL_BINE_BUFFER_MANAGEMENT=PERMUTATION` |
-| Bine flat tree | `NCCL_ALGO=BINE NCCL_BINE_VARIANT=TREE` |
-
-`NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=TUNING` prints the algorithm and protocol of each call.
-
-**What the result means**
-
-- GLL much faster than LL with Ring: LL's problem on MeluXina is the CPU memory path.
-- GLL equal to LL, LL6 faster: LL is limited by its bandwidth, not by the buffer.
-- Neither helps: look at the network or the CPU binding of the processes first.
-- To test the explanation above, repeat Bine with `NCCL_MAX_NCHANNELS=1` and `2`, LL against GLL.
 
 ## Open points
 
