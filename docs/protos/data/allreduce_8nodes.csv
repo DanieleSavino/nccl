@@ -1,0 +1,235 @@
+algorithm,kernel,protocol,bytes,median_us,q1_us,q3_us,timings
+Bine,butterfly,LL,1024,59.80,53.90,62.62,12
+Bine,butterfly,LL,2048,59.37,58.13,61.85,12
+Bine,butterfly,LL,4096,59.73,56.96,62.90,12
+Bine,butterfly,LL,8192,64.43,62.32,78.30,12
+Bine,butterfly,LL,16384,73.02,71.05,76.20,12
+Bine,butterfly,LL,32768,90.88,89.17,98.96,12
+Bine,butterfly,LL,65536,95.40,94.02,96.71,12
+Bine,butterfly,LL,131072,111.45,110.05,117.82,12
+Bine,butterfly,LL,262144,134.79,130.56,136.80,12
+Bine,butterfly,LL,524288,181.75,177.34,192.74,12
+Bine,butterfly,LL,1048576,279.36,269.42,309.04,12
+Bine,butterfly,LL,2097152,427.90,424.86,446.40,12
+Bine,butterfly,LL,4194304,811.79,775.01,886.48,12
+Bine,butterfly,LL6,1024,61.36,56.37,65.60,12
+Bine,butterfly,LL6,2048,65.95,62.10,67.11,12
+Bine,butterfly,LL6,4096,62.57,62.41,67.34,12
+Bine,butterfly,LL6,8192,73.06,66.16,99.23,12
+Bine,butterfly,LL6,16384,83.75,79.74,90.81,12
+Bine,butterfly,LL6,32768,97.52,94.82,107.94,12
+Bine,butterfly,LL6,65536,95.87,94.96,98.21,12
+Bine,butterfly,LL6,131072,122.75,119.03,129.33,12
+Bine,butterfly,LL6,262144,132.94,131.20,136.15,12
+Bine,butterfly,LL6,524288,162.70,160.81,169.21,12
+Bine,butterfly,LL6,1048576,229.82,223.96,248.90,12
+Bine,butterfly,LL6,2097152,353.75,347.23,364.39,12
+Bine,butterfly,LL6,4194304,573.20,550.02,578.23,12
+Bine,butterfly,SIMPLE,1024,147.81,143.20,157.59,12
+Bine,butterfly,SIMPLE,2048,153.81,144.20,157.59,12
+Bine,butterfly,SIMPLE,4096,152.16,147.00,157.91,12
+Bine,butterfly,SIMPLE,8192,144.47,143.20,145.83,12
+Bine,butterfly,SIMPLE,16384,152.91,149.47,171.32,12
+Bine,butterfly,SIMPLE,32768,178.16,177.23,181.04,12
+Bine,butterfly,SIMPLE,65536,186.65,185.51,203.69,12
+Bine,butterfly,SIMPLE,131072,197.47,196.53,207.25,12
+Bine,butterfly,SIMPLE,262144,239.16,228.61,244.70,12
+Bine,butterfly,SIMPLE,524288,252.11,250.06,261.10,12
+Bine,butterfly,SIMPLE,1048576,300.77,291.13,306.79,12
+Bine,butterfly,SIMPLE,2097152,396.72,383.11,412.03,12
+Bine,butterfly,SIMPLE,4194304,578.74,573.97,593.87,12
+Bine,multi-lane butterfly,LL,1024,61.28,57.19,66.05,12
+Bine,multi-lane butterfly,LL,2048,61.74,60.51,73.26,12
+Bine,multi-lane butterfly,LL,4096,64.86,60.38,66.52,12
+Bine,multi-lane butterfly,LL,8192,73.25,68.69,77.38,12
+Bine,multi-lane butterfly,LL,16384,79.25,74.91,91.08,12
+Bine,multi-lane butterfly,LL,32768,94.46,92.98,96.61,12
+Bine,multi-lane butterfly,LL,65536,100.36,96.33,108.29,12
+Bine,multi-lane butterfly,LL,131072,113.38,111.08,123.31,12
+Bine,multi-lane butterfly,LL,262144,127.29,126.86,130.86,12
+Bine,multi-lane butterfly,LL,524288,169.33,161.26,198.87,12
+Bine,multi-lane butterfly,LL,1048576,241.94,238.25,258.74,12
+Bine,multi-lane butterfly,LL,2097152,398.18,387.32,413.05,12
+Bine,multi-lane butterfly,LL,4194304,685.70,682.67,701.85,12
+Bine,multi-lane butterfly,LL6,1024,68.13,66.06,83.85,12
+Bine,multi-lane butterfly,LL6,2048,68.48,66.73,86.38,12
+Bine,multi-lane butterfly,LL6,4096,67.63,67.00,82.49,12
+Bine,multi-lane butterfly,LL6,8192,85.44,79.86,115.10,12
+Bine,multi-lane butterfly,LL6,16384,81.94,81.28,87.89,12
+Bine,multi-lane butterfly,LL6,32768,98.33,97.68,104.11,12
+Bine,multi-lane butterfly,LL6,65536,99.69,98.91,100.27,12
+Bine,multi-lane butterfly,LL6,131072,121.75,120.46,130.81,12
+Bine,multi-lane butterfly,LL6,262144,133.20,131.71,190.66,12
+Bine,multi-lane butterfly,LL6,524288,153.59,152.22,168.15,12
+Bine,multi-lane butterfly,LL6,1048576,204.23,198.41,232.48,12
+Bine,multi-lane butterfly,LL6,2097152,307.05,295.41,317.15,12
+Bine,multi-lane butterfly,LL6,4194304,499.66,490.87,524.43,12
+Bine,multi-lane butterfly,SIMPLE,1024,143.92,141.51,157.46,12
+Bine,multi-lane butterfly,SIMPLE,2048,145.54,141.96,151.89,12
+Bine,multi-lane butterfly,SIMPLE,4096,147.25,142.31,164.15,12
+Bine,multi-lane butterfly,SIMPLE,8192,146.52,145.77,153.89,12
+Bine,multi-lane butterfly,SIMPLE,16384,154.22,149.05,193.07,12
+Bine,multi-lane butterfly,SIMPLE,32768,174.90,172.57,182.57,12
+Bine,multi-lane butterfly,SIMPLE,65536,181.07,180.18,194.24,12
+Bine,multi-lane butterfly,SIMPLE,131072,191.62,190.17,225.58,12
+Bine,multi-lane butterfly,SIMPLE,262144,225.86,220.93,229.36,12
+Bine,multi-lane butterfly,SIMPLE,524288,227.56,226.23,241.70,12
+Bine,multi-lane butterfly,SIMPLE,1048576,260.30,258.58,278.79,12
+Bine,multi-lane butterfly,SIMPLE,2097152,332.73,329.25,341.38,12
+Bine,multi-lane butterfly,SIMPLE,4194304,479.67,473.44,515.39,12
+Bine,multi-lane recursive doubling,LL,1024,47.34,40.34,50.12,12
+Bine,multi-lane recursive doubling,LL,2048,43.93,43.32,47.36,12
+Bine,multi-lane recursive doubling,LL,4096,48.69,45.05,51.44,12
+Bine,multi-lane recursive doubling,LL,8192,47.66,47.34,54.83,12
+Bine,multi-lane recursive doubling,LL,16384,55.83,52.66,60.16,12
+Bine,multi-lane recursive doubling,LL,32768,68.46,65.59,71.08,12
+Bine,multi-lane recursive doubling,LL,65536,73.29,69.50,82.72,12
+Bine,multi-lane recursive doubling,LL,131072,91.97,88.50,93.88,12
+Bine,multi-lane recursive doubling,LL,262144,119.61,116.13,125.25,12
+Bine,multi-lane recursive doubling,LL,524288,175.76,172.73,187.52,12
+Bine,multi-lane recursive doubling,LL,1048576,285.03,278.01,310.65,12
+Bine,multi-lane recursive doubling,LL,2097152,476.72,467.68,484.78,12
+Bine,multi-lane recursive doubling,LL,4194304,890.42,847.83,914.14,12
+Bine,multi-lane recursive doubling,LL6,1024,46.88,44.43,54.52,12
+Bine,multi-lane recursive doubling,LL6,2048,54.77,47.96,75.91,12
+Bine,multi-lane recursive doubling,LL6,4096,50.11,49.83,53.00,12
+Bine,multi-lane recursive doubling,LL6,8192,58.85,56.27,66.62,12
+Bine,multi-lane recursive doubling,LL6,16384,60.96,60.42,64.01,12
+Bine,multi-lane recursive doubling,LL6,32768,70.58,69.80,73.34,12
+Bine,multi-lane recursive doubling,LL6,65536,75.13,72.64,83.87,12
+Bine,multi-lane recursive doubling,LL6,131072,97.16,92.18,104.10,12
+Bine,multi-lane recursive doubling,LL6,262144,111.66,110.33,116.52,12
+Bine,multi-lane recursive doubling,LL6,524288,146.44,145.85,151.00,12
+Bine,multi-lane recursive doubling,LL6,1048576,222.39,212.09,233.31,12
+Bine,multi-lane recursive doubling,LL6,2097152,350.98,344.49,361.65,12
+Bine,multi-lane recursive doubling,LL6,4194304,590.91,581.67,632.87,12
+Bine,multi-lane recursive doubling,SIMPLE,1024,93.28,92.41,99.25,12
+Bine,multi-lane recursive doubling,SIMPLE,2048,94.04,90.22,99.92,12
+Bine,multi-lane recursive doubling,SIMPLE,4096,96.35,93.40,114.06,12
+Bine,multi-lane recursive doubling,SIMPLE,8192,102.73,100.21,111.00,12
+Bine,multi-lane recursive doubling,SIMPLE,16384,103.21,99.04,106.70,12
+Bine,multi-lane recursive doubling,SIMPLE,32768,116.31,114.32,118.81,12
+Bine,multi-lane recursive doubling,SIMPLE,65536,119.82,118.13,128.26,12
+Bine,multi-lane recursive doubling,SIMPLE,131072,125.92,124.85,134.19,12
+Bine,multi-lane recursive doubling,SIMPLE,262144,143.57,142.12,150.44,12
+Bine,multi-lane recursive doubling,SIMPLE,524288,180.02,173.95,195.54,12
+Bine,multi-lane recursive doubling,SIMPLE,1048576,240.63,232.59,247.67,12
+Bine,multi-lane recursive doubling,SIMPLE,2097152,384.14,381.43,399.26,12
+Bine,multi-lane recursive doubling,SIMPLE,4194304,697.52,685.88,775.34,12
+Bine,recursive doubling,LL,1024,35.23,34.25,42.30,12
+Bine,recursive doubling,LL,2048,39.39,38.81,43.37,12
+Bine,recursive doubling,LL,4096,43.83,43.45,44.95,12
+Bine,recursive doubling,LL,8192,48.97,46.65,51.47,12
+Bine,recursive doubling,LL,16384,55.01,50.83,60.96,12
+Bine,recursive doubling,LL,32768,72.67,69.47,76.55,12
+Bine,recursive doubling,LL,65536,97.44,95.05,100.73,12
+Bine,recursive doubling,LL,131072,144.23,142.51,147.43,12
+Bine,recursive doubling,LL,262144,235.62,232.62,270.26,12
+Bine,recursive doubling,LL,524288,393.75,385.62,404.34,12
+Bine,recursive doubling,LL,1048576,672.50,665.91,695.56,12
+Bine,recursive doubling,LL,2097152,1254.78,1215.77,1316.89,12
+Bine,recursive doubling,LL,4194304,2407.20,2278.75,2464.59,12
+Bine,recursive doubling,LL6,1024,41.69,34.92,58.89,12
+Bine,recursive doubling,LL6,2048,39.16,38.89,41.75,12
+Bine,recursive doubling,LL6,4096,43.72,43.26,46.47,12
+Bine,recursive doubling,LL6,8192,46.69,45.52,51.03,12
+Bine,recursive doubling,LL6,16384,50.08,49.36,53.25,12
+Bine,recursive doubling,LL6,32768,66.69,64.92,70.18,12
+Bine,recursive doubling,LL6,65536,80.90,77.94,93.94,12
+Bine,recursive doubling,LL6,131072,121.65,115.53,126.56,12
+Bine,recursive doubling,LL6,262144,173.62,172.23,183.03,12
+Bine,recursive doubling,LL6,524288,294.44,285.20,336.83,12
+Bine,recursive doubling,LL6,1048576,481.29,478.90,518.19,12
+Bine,recursive doubling,LL6,2097152,861.00,852.11,931.31,12
+Bine,recursive doubling,LL6,4194304,1611.20,1571.06,1649.45,12
+Bine,recursive doubling,SIMPLE,1024,80.03,79.53,85.72,12
+Bine,recursive doubling,SIMPLE,2048,83.66,83.15,93.87,12
+Bine,recursive doubling,SIMPLE,4096,84.82,83.27,90.09,12
+Bine,recursive doubling,SIMPLE,8192,91.88,87.92,109.22,12
+Bine,recursive doubling,SIMPLE,16384,105.14,102.05,108.16,12
+Bine,recursive doubling,SIMPLE,32768,129.38,127.45,135.25,12
+Bine,recursive doubling,SIMPLE,65536,136.30,135.10,140.19,12
+Bine,recursive doubling,SIMPLE,131072,160.09,156.33,174.15,12
+Bine,recursive doubling,SIMPLE,262144,208.47,204.97,229.49,12
+Bine,recursive doubling,SIMPLE,524288,363.63,359.18,381.08,12
+Bine,recursive doubling,SIMPLE,1048576,673.70,663.47,710.16,12
+Bine,recursive doubling,SIMPLE,2097152,1313.40,1238.20,1365.13,12
+Bine,recursive doubling,SIMPLE,4194304,2522.14,2447.43,2627.48,12
+Ring,,LL,1024,92.84,92.22,99.62,12
+Ring,,LL,2048,93.32,92.92,105.31,12
+Ring,,LL,4096,99.08,93.91,110.96,12
+Ring,,LL,8192,95.26,94.94,96.76,12
+Ring,,LL,16384,98.91,98.46,104.72,12
+Ring,,LL,32768,103.84,103.14,115.71,12
+Ring,,LL,65536,118.39,117.69,124.65,12
+Ring,,LL,131072,135.72,135.10,136.87,12
+Ring,,LL,262144,137.45,136.88,143.27,12
+Ring,,LL,524288,144.09,142.69,145.66,12
+Ring,,LL,1048576,205.72,197.52,239.31,12
+Ring,,LL,2097152,468.20,435.56,499.07,12
+Ring,,LL,4194304,593.48,559.30,638.98,12
+Ring,,LL6,1024,98.56,93.90,105.43,12
+Ring,,LL6,2048,96.28,93.63,102.84,12
+Ring,,LL6,4096,96.97,93.91,112.67,12
+Ring,,LL6,8192,99.02,96.11,103.98,12
+Ring,,LL6,16384,101.19,97.61,104.22,12
+Ring,,LL6,32768,102.16,101.64,106.26,12
+Ring,,LL6,65536,111.31,108.74,118.17,12
+Ring,,LL6,131072,136.24,128.66,161.00,12
+Ring,,LL6,262144,134.00,132.25,141.70,12
+Ring,,LL6,524288,140.36,136.29,208.52,12
+Ring,,LL6,1048576,174.32,170.36,179.29,12
+Ring,,LL6,2097152,343.89,331.94,419.70,12
+Ring,,LL6,4194304,484.70,458.17,584.57,12
+Ring,,SIMPLE,1024,448.31,437.77,475.68,12
+Ring,,SIMPLE,2048,453.66,431.53,508.25,12
+Ring,,SIMPLE,4096,440.29,430.74,444.94,12
+Ring,,SIMPLE,8192,489.21,452.19,659.90,12
+Ring,,SIMPLE,16384,460.35,440.15,496.05,12
+Ring,,SIMPLE,32768,471.26,468.23,485.51,12
+Ring,,SIMPLE,65536,474.66,468.13,481.75,12
+Ring,,SIMPLE,131072,514.48,504.74,522.62,12
+Ring,,SIMPLE,262144,524.82,523.34,530.18,12
+Ring,,SIMPLE,524288,527.38,525.29,545.68,12
+Ring,,SIMPLE,1048576,556.68,552.57,571.64,12
+Ring,,SIMPLE,2097152,588.89,578.81,627.46,12
+Ring,,SIMPLE,4194304,750.44,698.53,850.38,12
+Tree,,LL,1024,45.41,44.56,51.82,12
+Tree,,LL,2048,51.98,49.82,54.33,12
+Tree,,LL,4096,57.08,55.20,60.89,12
+Tree,,LL,8192,57.13,56.43,60.88,12
+Tree,,LL,16384,57.88,57.48,60.50,12
+Tree,,LL,32768,56.49,55.02,59.05,12
+Tree,,LL,65536,73.94,72.13,75.09,12
+Tree,,LL,131072,98.13,97.64,98.66,12
+Tree,,LL,262144,162.93,155.59,195.41,12
+Tree,,LL,524288,205.81,202.18,219.30,12
+Tree,,LL,1048576,340.12,328.28,356.19,12
+Tree,,LL,2097152,575.88,553.09,622.76,12
+Tree,,LL,4194304,966.94,938.58,1007.48,12
+Tree,,LL6,1024,43.36,39.92,46.70,12
+Tree,,LL6,2048,43.28,41.85,46.32,12
+Tree,,LL6,4096,48.02,47.45,50.88,12
+Tree,,LL6,8192,53.28,52.86,55.94,12
+Tree,,LL6,16384,53.41,53.17,54.95,12
+Tree,,LL6,32768,52.05,50.74,54.74,12
+Tree,,LL6,65536,62.27,60.83,67.53,12
+Tree,,LL6,131072,86.19,82.68,89.68,12
+Tree,,LL6,262144,119.21,118.08,123.92,12
+Tree,,LL6,524288,167.74,166.49,169.53,12
+Tree,,LL6,1048576,271.88,261.74,314.48,12
+Tree,,LL6,2097152,409.50,405.28,422.44,12
+Tree,,LL6,4194304,739.22,722.10,787.80,12
+Tree,,SIMPLE,1024,143.39,143.01,155.71,12
+Tree,,SIMPLE,2048,155.58,144.73,157.63,12
+Tree,,SIMPLE,4096,157.54,152.00,169.32,12
+Tree,,SIMPLE,8192,159.38,158.83,160.55,12
+Tree,,SIMPLE,16384,189.04,187.90,191.85,12
+Tree,,SIMPLE,32768,221.25,218.88,236.86,12
+Tree,,SIMPLE,65536,223.00,221.42,227.97,12
+Tree,,SIMPLE,131072,224.42,222.31,234.79,12
+Tree,,SIMPLE,262144,227.76,226.29,235.50,12
+Tree,,SIMPLE,524288,285.95,285.27,293.89,12
+Tree,,SIMPLE,1048576,400.35,392.75,414.66,12
+Tree,,SIMPLE,2097152,610.11,606.84,628.64,12
+Tree,,SIMPLE,4194304,1038.72,1031.46,1076.18,12
