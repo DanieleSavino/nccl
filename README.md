@@ -75,7 +75,7 @@ Broadcast and Reduce (time in us, 32 GPUs, Bine default vs NCCL's best; `NCCL_AL
 **Best configurations**
 - Defaults are the best found: HIER + SEND on several multi-GPU nodes; butterfly BLOCK_BY_BLOCK with per-channel rotation on one 4-GPU node.
 - Protocol: LL below about 1 MB, SIMPLE above. Never LL128 across nodes.
-- Local NIC (`NCCL_BINE_LOCAL_NIC` auto) is required for LL: forcing it off makes LL 3x-10x slower.
+- Local NIC (`NCCL_BINE_LOCAL_NIC`): keep auto. Large LL calls need the local NIC: without it LL AllReduce on 8 nodes is 1.6x slower at 256 KB and 4.5x at 512 KB, and LL at 4 MB was 3x-10x slower in the December runs. Several NICs per GPU help SIMPLE in the automatic mode only around 128-512 KB (8 nodes, mostly Broadcast: 256 KB 67 to 44 us), so there is no separate choice per protocol.
 - 32 channels for multi-lane SIMPLE Broadcast / Reduce at large sizes (automatic with `NCCL_ALGO=BINE`): Reduce 64 MB at 2 nodes 1322 to 966 us. In LL they were worse at 4 or more nodes, so LL does not use them.
 - `NCCL_BUFFSIZE=16M` on top helps large Reduce further (256 MB at 16 GPUs 11.1 to 6.0 ms, equal to Ring) but it is NCCL-wide and slows Ring, so it is a per-run setting.
 - LL wavefront pipelining (`NCCL_BINE_PIPELINE`, on by default) makes the flat butterflies up to 27% faster in LL.
