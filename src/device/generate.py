@@ -13,7 +13,7 @@ import shutil
 all_colls =  ["Broadcast","Reduce","AllGather","AllGatherV", "ReduceScatter","AllReduce","SendRecv"]
 all_redops = ["Sum","Prod","MinMax","PreMulSum","SumPostDiv"]
 all_tys =    ["i8","u8","i32","u32","i64","u64","f16","f32","f64","bf16","f8e4m3","f8e5m2"]
-all_protos = ["LL","LL128","SIMPLE","LL6"]
+all_protos = ["LL","LL128","SIMPLE","LL6","GLL","GLL6"]
 # INFO: [HLC] Added bine.
 all_algos =  ["TREE","RING","COLLNET_DIRECT","COLLNET_CHAIN","NVLS","NVLS_TREE","PAT","BINE"]
 
@@ -116,9 +116,9 @@ def required_cuda(coll, redop, ty, algo, proto):
 
   # INFO: [HLC] Don't filter out bine.
   if proto!="SIMPLE" and algo not in ("RING","TREE","BINE"): return None
-  # INFO: [HLC] LL6: must match ncclLL6Supported() in src/include/device.h
-  if proto=="LL6" and coll not in ("Broadcast","AllReduce"): return None
-  if proto=="LL6" and coll=="AllReduce" and ty in ("i64","u64","f64"): return None
+  # INFO: [HLC] LL6 / GLL / GLL6: must match ncclProtoSupported() in src/include/device.h
+  if proto in ("LL6","GLL","GLL6") and coll not in ("Broadcast","AllReduce"): return None
+  if proto in ("LL6","GLL6") and coll=="AllReduce" and ty in ("i64","u64","f64"): return None
 
   if coll in ("AllReduce","Reduce","ReduceScatter"):
     if redop=="SumPostDiv" and ty[0] not in ("i","u"): return None
@@ -159,8 +159,8 @@ def best_kernel(coll, redop, ty, algo, proto):
     # Modify this logic to control how many kernels are specialized.
     if coll=="Nop": return ("Generic", None, None, None, None)
     if coll=="SendRecv": return ("SendRecv", None, None, None, None)
-    # INFO: [HLC] LL6 gets the same specialized kernels as LL, so that the two compare fairly.
-    p = "LL6" if proto=="LL6" else "LL"
+    # INFO: [HLC] LL6 / GLL / GLL6 get the same specialized kernels as LL, so that they compare fairly.
+    p = proto if proto in ("LL6","GLL","GLL6") else "LL"
     if coll in ("AllGather","Broadcast","AllGatherV"): return (coll, None, None, "RING", p)
     return (coll, "Sum", ty, ("TREE" if algo=="TREE" else "RING"), p)
   # Need to ensure kernel is specialize for a primary function

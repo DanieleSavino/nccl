@@ -12,9 +12,9 @@
 // for reductions (generate.py, enqueue.cc).
 struct LL6Data { uint32_t w[3]; };
 
-template<typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload>
-class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
-  public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>> {
+template<typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload, bool GpuSend>
+class Primitives<T, RedOp, Fan, Direct, ProtoLL6T<GpuSend>, P2p, isNetOffload>:
+  public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL6T<GpuSend>, P2p, isNetOffload>> {
 
   // In the case of Fan::MaxRecv == 0, we need to force MaxRecv to 1 for this to compile
   // This is because of a recv buffer which is allocated to MaxRecv length in send-only cases.
@@ -42,6 +42,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
 
   struct ncclConnInfo* sendConn = NULL;
   volatile struct ncclConnFifo* sendConnFifo = NULL;
+  volatile uint64_t* sendConnTailPtr = NULL;   // GpuSend only
+  bool gllSend = false;                        // GpuSend only: some send goes through GLL buffers
   volatile uint64_t* sendConnHeadPtr = NULL;
   uint64_t sendConnHead;
   uint64_t sendConnHeadCache; // Cache last seen value
@@ -51,6 +53,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
   uint64_t sendStep[MaxSend];
   union ncclLLFifoLine* recvBuff[MaxRecv];
   union ncclLLFifoLine* sendBuff[MaxSend];
+  union ncclLLFifoLine* cpuBuff[GpuSend ? MaxSend : 0];   // LL6's buffer of a GLL6 connection, for the cleanup
 
   inline __device__ int recvOffset(int i) { return (recvStep[i]%NCCL_STEPS)*stepLines; }
   inline __device__ int sendOffset(int i) { return (sendStep[i]%NCCL_STEPS)*stepLines; }
@@ -101,6 +104,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
     if (NCCL_LL6_CLEAN(sendStep[i])) {
       const LL6Data zero = {{0, 0, 0}};
       for (int o = offset; o<stepLines; o+=nthreads) storeLL(sendPtr(i)+o, zero, sendFlag(i));
+      // LL6 shares the counter and may not see this step: clean its buffer too, the proxy checks the flags there.
+      if (GpuSend && cpuBuff[i])
+        for (int o = tid; o<stepLines; o+=nthreads) storeLL(cpuBuff[i]+sendOffset(i)+o, zero, sendFlag(i));
     }
     sendStep[i]++;
   }
@@ -319,6 +325,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
       for (int i=1; i < MaxSend && i < fan.nsend(); i++)
         incSend(i, offset);
       incSend(0, offset);
+      if (GpuSend && gllSend) {   // the proxy waits for the tail
+        barrier();
+        if (sendConnTailPtr) {
+          __threadfence_system();
+          *sendConnTailPtr = sendConnHead;
+        }
+      }
     }
   }
 
@@ -337,6 +350,11 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
 
   __device__ __forceinline__ void loadSendConn(struct ncclConnInfo* conn, int i) {
     sendBuff[i] = (union ncclLLFifoLine*)conn->buffs[NCCL_PROTO_LL6];
+    if (GpuSend && (conn->flags & NCCL_GLL_SEND)) {
+      gllSend = true;
+      cpuBuff[i] = sendBuff[i];
+      sendBuff[i] = (union ncclLLFifoLine*)conn->buffs[NCCL_PROTO_GLL6];
+    } else if (GpuSend) cpuBuff[i] = NULL;
     sendStep[i] = conn->ll6Step;
     if (wid == i) sendConn = conn;
   }
@@ -347,6 +365,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL6, P2p, isNetOffload>:
       sendConnHead = sendConn->step;
       sendConnLL6 = sendConn->ll6Step;
       sendConnFifo = sendConn->connFifo;
+      if (GpuSend && (sendConn->flags & NCCL_GLL_SEND)) sendConnTailPtr = sendConn->tail;
     }
   }
 

@@ -202,7 +202,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
     struct ncclTopoRanks** allTopoRanks, int* rings, struct ncclTopoGraph** graphs, struct ncclComm* parent);
 
 ncclResult_t ncclTopoInitTunerConstants(struct ncclComm* comm);
-bool ncclProtoLL6Requested();   // INFO: [HLC] NCCL_PROTO names LL6
+bool ncclProtoRequested(int proto);   // INFO: [HLC] NCCL_PROTO names this protocol
 ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCompCap, struct ncclTopoGraph** graphs);
 ncclResult_t ncclTopoGetAlgoTime(struct ncclComm* comm, int coll, int algorithm, int protocol, size_t nBytes, int numPipeOps, float* time);
 

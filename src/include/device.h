@@ -119,6 +119,18 @@ static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK 
 #define NCCL_LL6_DATA_PER_LINE 12
 static_assert(NCCL_LL6_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL6_CLEAN_MASK value");
 
+// INFO: [HLC] GLL / GLL6 are LL / LL6 on the wire: same lines, flags, step counters and receive buffers, and between
+// GPUs of a node exactly the same path. Only the sending side of a network connection differs: its buffer is in GPU
+// memory, read by the network card (GPUDirect). The proxy cannot check the flags there, so the GPU fences and writes
+// the tail once per chunk, as in SIMPLE. NCCL_GLL_SEND marks the connections that have these buffers.
+__host__ __device__ constexpr int ncclProtoWire(int proto) {
+  return proto == NCCL_PROTO_GLL ? NCCL_PROTO_LL : proto == NCCL_PROTO_GLL6 ? NCCL_PROTO_LL6 : proto;
+}
+__host__ __device__ constexpr bool ncclProtoIsGpuLL(int proto) { return ncclProtoWire(proto) != proto; }
+__host__ __device__ constexpr bool ncclProtoIsLL(int proto) {   // the whole family
+  return ncclProtoWire(proto) == NCCL_PROTO_LL || ncclProtoWire(proto) == NCCL_PROTO_LL6;
+}
+
 #define NCCL_LL128_LINESIZE 128
 #define NCCL_LL128_LINEELEMS (NCCL_LL128_LINESIZE/sizeof(uint64_t))
 #define NCCL_LL128_DATAELEMS (NCCL_LL128_LINEELEMS-1)
@@ -132,6 +144,7 @@ static_assert(NCCL_LL6_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL6_CLEAN_MAS
 #define NCCL_P2P_WRITE 0x01
 #define NCCL_P2P_READ  0x02
 #define NCCL_DIRECT_NIC   0x04
+#define NCCL_GLL_SEND     0x08  // network send connection with GLL / GLL6 buffers
 #define NCCL_NVLS_MIN_POLL 0x80
 
 // Number of named barriers supported by CUDA
@@ -359,10 +372,10 @@ struct alignas(16) ncclDevWorkBcast {
 };
 
 __host__ __device__ constexpr int ncclProtoGrainSize(int proto) {
-  return proto == NCCL_PROTO_LL ? 16 :
+  return ncclProtoWire(proto) == NCCL_PROTO_LL ? 16 :
          proto == NCCL_PROTO_LL128 ? WARP_SIZE*NCCL_LL128_SHMEM_ELEMS_PER_THREAD/NCCL_LL128_LINEELEMS*NCCL_LL128_DATAELEMS*sizeof(uint64_t) :
          proto == NCCL_PROTO_SIMPLE ? 512 :
-         proto == NCCL_PROTO_LL6 ? 4*NCCL_LL6_DATA_PER_LINE :  // also a multiple of LL's 16
+         ncclProtoWire(proto) == NCCL_PROTO_LL6 ? 4*NCCL_LL6_DATA_PER_LINE :  // also a multiple of LL's 16
          -1;
 }
 
@@ -609,10 +622,11 @@ extern bool const ncclDevKernelForFuncIsSpecialized[/*funcIndex*/];
 // Launch a one-rank reduction on stream.
 ncclResult_t ncclLaunchOneRank(void* dst, void const* src, size_t nElts, struct ncclDevRedOpFull redOp, ncclDataType_t type, cudaStream_t stream);
 
-// INFO: [HLC] LL6 kernels exist for these. Must match required_cuda() in "src/device/generate.py"
-inline bool ncclLL6Supported(int coll, int type) {
-  if (coll == ncclFuncBroadcast) return true;
-  return coll == ncclFuncAllReduce && type != ncclInt64 && type != ncclUint64 && type != ncclFloat64;
+// INFO: [HLC] LL6 / GLL / GLL6 kernels exist for these. Must match required_cuda() in "src/device/generate.py"
+inline bool ncclProtoSupported(int coll, int type, int proto) {
+  if (proto < NCCL_PROTO_LL6 || coll == ncclFuncBroadcast) return true;
+  if (coll != ncclFuncAllReduce) return false;
+  return proto == NCCL_PROTO_GLL || (type != ncclInt64 && type != ncclUint64 && type != ncclFloat64);
 }
 
 // `ncclNvlsSupported()` needs to be in sync with "func_valid" in "src/device/generate.py"

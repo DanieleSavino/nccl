@@ -61,7 +61,7 @@
 const char* ncclFuncStr[NCCL_NUM_FUNCTIONS] = { "Broadcast", "Reduce", "AllGather", "ReduceScatter", "AllReduce" };
 // INFO: [HLC] Added bine.
 const char* ncclAlgoStr[NCCL_NUM_ALGORITHMS] = { "Tree", "Ring", "CollNetDirect", "CollNetChain", "NVLS", "NVLSTree", "PAT", "BINE" };
-const char* ncclProtoStr[NCCL_NUM_PROTOCOLS] = { "LL", "LL128", "Simple", "LL6" };
+const char* ncclProtoStr[NCCL_NUM_PROTOCOLS] = { "LL", "LL128", "Simple", "LL6", "GLL", "GLL6" };
 
 NCCL_PARAM(GroupCudaStream, "GROUP_CUDA_STREAM", NCCL_GROUP_CUDA_STREAM);
 
@@ -803,14 +803,15 @@ NCCL_PARAM(P2pPciChunkSize, "P2P_PCI_CHUNKSIZE", (1 << 17)); /* 128 kB */
 NCCL_PARAM(P2pNvlChunkSize, "P2P_NVL_CHUNKSIZE", (1 << 19)); /* 512 kB */
 
 static ncclResult_t computeBuffSizes(struct ncclComm* comm) {
-  int64_t envs[NCCL_NUM_PROTOCOLS] = { ncclParamLlBuffSize(), ncclParamLl128BuffSize(), ncclParamBuffSize(), ncclParamLlBuffSize() };
-  int defaults[NCCL_NUM_PROTOCOLS] = { DEFAULT_LL_BUFFSIZE, DEFAULT_LL128_BUFFSIZE, DEFAULT_BUFFSIZE, DEFAULT_LL_BUFFSIZE };
+  int64_t envs[NCCL_NUM_PROTOCOLS] = { ncclParamLlBuffSize(), ncclParamLl128BuffSize(), ncclParamBuffSize(), ncclParamLlBuffSize(), 0, 0 };
+  int defaults[NCCL_NUM_PROTOCOLS] = { DEFAULT_LL_BUFFSIZE, DEFAULT_LL128_BUFFSIZE, DEFAULT_BUFFSIZE, DEFAULT_LL_BUFFSIZE, 0, 0 };
 
   for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
     comm->buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
   }
-  // INFO: [HLC] LL6 is off unless NCCL_PROTO names it: then it takes no memory either.
-  if (!ncclProtoLL6Requested()) comm->buffSizes[NCCL_PROTO_LL6] = 0;
+  // INFO: [HLC] LL6 is off unless NCCL_PROTO names it (or GLL6, which shares its buffers): then it takes no memory
+  // either. GLL / GLL6 have only network send buffers, added in transport/net.cc: 0 here.
+  if (!ncclProtoRequested(NCCL_PROTO_LL6) && !ncclProtoRequested(NCCL_PROTO_GLL6)) comm->buffSizes[NCCL_PROTO_LL6] = 0;
 
   if (comm->nNodes > 1) {
     // GBx platforms only have 4 GPUs per host, which reduces the aggregation factor.

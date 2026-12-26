@@ -38,6 +38,8 @@ static uint8_t ncclStringToProto(const char* proto) {
   if (0 == strcmp(proto, "LL")) return NCCL_PROTO_LL;
   if (0 == strcmp(proto, "LL128")) return NCCL_PROTO_LL128;
   if (0 == strcmp(proto, "LL6")) return NCCL_PROTO_LL6;
+  if (0 == strcmp(proto, "GLL")) return NCCL_PROTO_GLL;
+  if (0 == strcmp(proto, "GLL6")) return NCCL_PROTO_GLL6;
   return NCCL_PROTO_SIMPLE;
 }
 

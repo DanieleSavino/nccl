@@ -43,7 +43,10 @@ typedef ncclNvlDomainInfo_v6_t ncclNvlDomainInfo_t;
 // INFO: [HLC] LL6: LL with 6 bytes of data and a 2-byte flag per 8 bytes (device/prims_ll6.h). Last, and
 // not part of the tuner plugin interface: plugins keep seeing the NCCL_NUM_PROTOCOLS_V5 protocols.
 #define NCCL_PROTO_LL6 3
-#define NCCL_NUM_PROTOCOLS 4 // LL/LL128/Simple/LL6
+// INFO: [HLC] GLL / GLL6: LL / LL6 with the network send buffer in GPU memory (ncclProtoWire() in device.h).
+#define NCCL_PROTO_GLL 4
+#define NCCL_PROTO_GLL6 5
+#define NCCL_NUM_PROTOCOLS 6 // LL/LL128/Simple/LL6/GLL/GLL6
 
 #define NCCL_ALGO_PROTO_IGNORE -1.0
 

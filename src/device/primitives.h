@@ -43,8 +43,10 @@ struct ProtoSimple {
   static constexpr int MaxGroupWidth = 2;
 };
 
-struct ProtoLL {
-  static constexpr int Id = NCCL_PROTO_LL;
+// INFO: [HLC] GpuSend: GLL, see ncclProtoWire() in device.h
+template<bool GpuSend>
+struct ProtoLLT {
+  static constexpr int Id = GpuSend ? NCCL_PROTO_GLL : NCCL_PROTO_LL;
 
   // Data bytes (no flags etc) in one step of the fifo queue.
   __device__ static int calcBytePerStep() {
@@ -58,8 +60,12 @@ struct ProtoLL {
   static constexpr int MaxGroupWidth = 1;
 };
 
-struct ProtoLL6 {
-  static constexpr int Id = NCCL_PROTO_LL6;
+using ProtoLL = ProtoLLT<false>;
+using ProtoGLL = ProtoLLT<true>;
+
+template<bool GpuSend>
+struct ProtoLL6T {
+  static constexpr int Id = GpuSend ? NCCL_PROTO_GLL6 : NCCL_PROTO_LL6;
 
   // Data bytes (no flags etc) in one step of the fifo queue.
   __device__ static int calcBytePerStep() {
@@ -72,6 +78,9 @@ struct ProtoLL6 {
   // Group width is how many consecutive group values a subchannel occupies.
   static constexpr int MaxGroupWidth = 1;
 };
+
+using ProtoLL6 = ProtoLL6T<false>;
+using ProtoGLL6 = ProtoLL6T<true>;
 
 struct ProtoLL128 {
   static constexpr int Id = NCCL_PROTO_LL128;

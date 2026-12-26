@@ -302,6 +302,20 @@ struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_LL6> 
   }
 };
 
+template<typename T, typename RedOp>
+struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_GLL> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runRing<T, RedOp, ProtoGLL>(tid, nthreads, work);
+  }
+};
+
+template<typename T, typename RedOp>
+struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_GLL6> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runRing<T, RedOp, ProtoGLL6>(tid, nthreads, work);
+  }
+};
+
 // Same kernel choice as the proxy (SaveProxyBine) and the transport.
 __device__ __forceinline__ bool bineBcastHier(int proto, struct ncclDevWorkColl *work, int eltSize) {
   const ncclBine *bine = &ncclShmem.channel.bine;
@@ -356,5 +370,27 @@ struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL6> 
       runBineHierBcast<T, RedOp, ProtoLL6>(tid, nthreads, work);
     else
       runBineRooted<T, RedOp, ProtoLL6>(tid, nthreads, work);
+  }
+};
+
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_GLL> {
+  __device__ __forceinline__ void run(int tid, int nthreads,
+                                      struct ncclDevWorkColl *work) {
+    if (bineBcastHier(NCCL_PROTO_GLL, work, sizeof(T)))
+      runBineHierBcast<T, RedOp, ProtoGLL>(tid, nthreads, work);
+    else
+      runBineRooted<T, RedOp, ProtoGLL>(tid, nthreads, work);
+  }
+};
+
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_GLL6> {
+  __device__ __forceinline__ void run(int tid, int nthreads,
+                                      struct ncclDevWorkColl *work) {
+    if (bineBcastHier(NCCL_PROTO_GLL6, work, sizeof(T)))
+      runBineHierBcast<T, RedOp, ProtoGLL6>(tid, nthreads, work);
+    else
+      runBineRooted<T, RedOp, ProtoGLL6>(tid, nthreads, work);
   }
 };

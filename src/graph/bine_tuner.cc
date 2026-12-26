@@ -80,8 +80,10 @@ ncclResult_t ncclBineTunerInit(struct ncclComm* comm) {
         t->active = true;
       }
     }
-    // LL6 has no measurements in the built-in table: same kernels as LL, unless the table file has its own.
+    // No measurements of these in the built-in table: same kernels as LL (GLL6: as LL6), unless the table file has some.
     if (t->curve[coll][NCCL_PROTO_LL6].n == 0) t->curve[coll][NCCL_PROTO_LL6] = t->curve[coll][NCCL_PROTO_LL];
+    if (t->curve[coll][NCCL_PROTO_GLL].n == 0) t->curve[coll][NCCL_PROTO_GLL] = t->curve[coll][NCCL_PROTO_LL];
+    if (t->curve[coll][NCCL_PROTO_GLL6].n == 0) t->curve[coll][NCCL_PROTO_GLL6] = t->curve[coll][NCCL_PROTO_LL6];
   }
   INFO(NCCL_INIT, "Bine tuner: %s, %d nodes x %d ranks, table %s", t->active ? "active" : "no data for this shape",
        nNodes, ppn, env && strcmp(env, "1") ? env : "built-in");

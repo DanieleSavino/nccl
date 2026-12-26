@@ -5,9 +5,9 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
-template<typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload>
-class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
-  public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>> {
+template<typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload, bool GpuSend>
+class Primitives<T, RedOp, Fan, Direct, ProtoLLT<GpuSend>, P2p, isNetOffload>:
+  public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLLT<GpuSend>, P2p, isNetOffload>> {
 
   // In the case of Fan::MaxRecv == 0, we need to force MaxRecv to 1 for this to compile
   // This is because of a recv buffer which is allocated to MaxRecv length in send-only cases.
@@ -33,6 +33,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
 
   struct ncclConnInfo* sendConn = NULL;
   volatile struct ncclConnFifo* sendConnFifo = NULL;
+  volatile uint64_t* sendConnTailPtr = NULL;   // GpuSend only
+  bool gllSend = false;                        // GpuSend only: some send goes through GLL buffers
   volatile uint64_t* sendConnHeadPtr = NULL;
   uint64_t sendConnHead;
   uint64_t sendConnHeadCache; // Cache last seen value
@@ -300,6 +302,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
       for (int i=1; i < MaxSend && i < fan.nsend(); i++)
         incSend(i, offset);
       incSend(0, offset);
+      if (GpuSend && gllSend) {   // the proxy waits for the tail
+        barrier();
+        if (sendConnTailPtr) {
+          __threadfence_system();
+          *sendConnTailPtr = sendConnHead;
+        }
+      }
     }
   }
 
@@ -317,6 +326,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
 
   __device__ __forceinline__ void loadSendConn(struct ncclConnInfo* conn, int i) {
     sendBuff[i] = (union ncclLLFifoLine*)conn->buffs[NCCL_PROTO_LL];
+    if (GpuSend && (conn->flags & NCCL_GLL_SEND)) {
+      gllSend = true;
+      sendBuff[i] = (union ncclLLFifoLine*)conn->buffs[NCCL_PROTO_GLL];
+    }
     sendStep[i] = conn->step;
     if (wid == i) sendConn = conn;
   }
@@ -326,6 +339,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
       sendConnHeadCache = *sendConnHeadPtr;
       sendConnHead = sendConn->step;
       sendConnFifo = sendConn->connFifo;
+      if (GpuSend && (sendConn->flags & NCCL_GLL_SEND)) sendConnTailPtr = sendConn->tail;
     }
   }
 

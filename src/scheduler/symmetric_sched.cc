@@ -162,7 +162,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
             int nvlsSupport = comm->nvlsSupport && (ncclNvlsSupported(task->opDev.op, headTask->datatype) || headTask->func == ncclFuncAllGather);
             NCCLCHECK(ncclGetCollNetSupport(comm, headTask, &collNetSupport));
             NOWARN(ncclGetAlgoInfo(comm, headTask, collNetSupport, nvlsSupport, 1), NCCL_COLL);
-            needFallback = (headTask->protocol != NCCL_PROTO_LL && headTask->protocol != NCCL_PROTO_LL6);
+            needFallback = !ncclProtoIsLL(headTask->protocol);
           }
         }
       }
