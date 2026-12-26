@@ -108,7 +108,7 @@ struct sendNetResources {
   int buffSizes[NCCL_NUM_PROTOCOLS];
   void* mhandles[NCCL_NUM_PROTOCOLS];
   uint64_t step;
-  uint64_t llLastCleaning;
+  uint64_t ll6Step;   // LL6 steps only (NCCL_LL6_CLEAN_MASK)
   int netDeviceVersion;
   ncclNetDeviceType netDeviceType;
   ncclNetDeviceHandle_t* netDeviceHandle;
@@ -142,7 +142,7 @@ struct recvNetResources {
   int buffSizes[NCCL_NUM_PROTOCOLS];
   void* mhandles[NCCL_NUM_PROTOCOLS];
   uint64_t step;
-  uint64_t llLastCleaning;
+  uint64_t ll6Step;   // LL6 steps only (NCCL_LL6_CLEAN_MASK)
   int netDeviceVersion;
   ncclNetDeviceType netDeviceType;
   ncclNetDeviceHandle_t* netDeviceHandle;
@@ -893,7 +893,8 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
 
   if (resources->shared == 0) { // Only allocate dedicated buffers for ring/tree, not for p2p
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
-      NCCL_NET_MAP_ADD_POINTER(map, 0, p!= NCCL_PROTO_LL && resources->useGdr ? 1 : 0, proxyState->buffSizes[p], buffs[p]);
+      if (proxyState->buffSizes[p] == 0) continue;   // LL6 when off
+      NCCL_NET_MAP_ADD_POINTER(map, 0, p!= NCCL_PROTO_LL && p != NCCL_PROTO_LL6 && resources->useGdr ? 1 : 0, proxyState->buffSizes[p], buffs[p]);
       resources->buffSizes[p] = proxyState->buffSizes[p];
     }
   } else {
@@ -1060,6 +1061,7 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
 
   if (resources->shared == 0) { // Only allocate dedicated buffers for ring/tree, not for p2p
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
+      if (proxyState->buffSizes[p] == 0) continue;   // LL6 when off
       NCCL_NET_MAP_ADD_POINTER(map, 0, resources->useGdr ? 1 : 0, proxyState->buffSizes[p], buffs[p]);
       resources->buffSizes[p] = proxyState->buffSizes[p];
     }
@@ -1254,6 +1256,10 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
       sub->base = ROUNDUP(resources->step, args->chunkSteps);
       // Set step base for next op
       resources->step = sub->base + sub->nsteps;
+      if (args->protocol == NCCL_PROTO_LL6) {
+        sub->ll6Base = resources->ll6Step;
+        resources->ll6Step += sub->nsteps;
+      }
       sub->posted = sub->transmitted = sub->done = 0;
       ncclProfilerRecordProxyOpEventState(s, args, ncclProfilerProxyOpInProgress_v4);
       if (!sub->reg)
@@ -1303,11 +1309,13 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         int buffSlot = (sub->base+sub->transmitted)%NCCL_STEPS;
         volatile uint64_t* recvTail = &resources->recvMem->tail;
         uint64_t tail = sub->base + sub->transmitted;
-        if (connFifo[buffSlot].size != -1 && (*recvTail > tail || p == NCCL_PROTO_LL)) {
+        if (connFifo[buffSlot].size != -1 && (*recvTail > tail || p == NCCL_PROTO_LL || p == NCCL_PROTO_LL6)) {
           // We have something to receive, let's check if it's completely ready.
           int size = connFifo[buffSlot].size;
           bool shared = (p == NCCL_PROTO_SIMPLE) && resources->shared;
-          char* buff = shared ? localBuff+connFifo[buffSlot].offset : localBuff+buffSlot*stepSize;
+          // LL6 data slots follow the LL6 step counter, connFifo the shared one
+          const int dataSlot = p == NCCL_PROTO_LL6 ? (sub->ll6Base+sub->transmitted)%NCCL_STEPS : buffSlot;
+          char* buff = shared ? localBuff+connFifo[buffSlot].offset : localBuff+dataSlot*stepSize;
           int ready = 1;
           if (p == NCCL_PROTO_LL128) {
             ready = resources->useGdr;
@@ -1330,6 +1338,15 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
               volatile uint32_t *f1 = &lines[i].flag1;
               volatile uint32_t *f2 = &lines[i].flag2;
               if (f1[0] != flag || f2[0] != flag) { ready = 0; break; }
+            }
+          } else if (p == NCCL_PROTO_LL6) {
+            uint32_t flag = NCCL_LL6_FLAG(sub->ll6Base+sub->transmitted+1);
+            int nFifoLines = DIVUP(size, sizeof(union ncclLLFifoLine));
+            union ncclLLFifoLine* lines = (union ncclLLFifoLine*)buff;
+            for (int i=0; i<nFifoLines; i++) {
+              volatile uint32_t *f1 = &lines[i].flag1;
+              volatile uint32_t *f2 = &lines[i].flag2;
+              if ((f1[0] >> 16) != flag || (f2[0] >> 16) != flag) { ready = 0; break; }
             }
           } else if (p == NCCL_PROTO_SIMPLE) {
             if (resources->shared) {
@@ -1433,6 +1450,10 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
       sub->base = ROUNDUP(resources->step, args->chunkSteps);
       // Set step base for next op
       resources->step = sub->base + sub->nsteps;
+      if (args->protocol == NCCL_PROTO_LL6) {
+        sub->ll6Base = resources->ll6Step;
+        resources->ll6Step += sub->nsteps;
+      }
       sub->posted = sub->received = sub->transmitted = sub->done = 0;
       sub->regBufferReady = 0;
       for (int i=0; i<groupSize; i++) sub[-i].groupSize = groupSize;
@@ -1491,7 +1512,8 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
               }
             }
           } else {
-            ptrs[subCount] = localBuff+buffSlot*stepSize;
+            const int dataSlot = p == NCCL_PROTO_LL6 ? (sub->ll6Base+sub->posted)%NCCL_STEPS : buffSlot;
+            ptrs[subCount] = localBuff+dataSlot*stepSize;
             sizes[subCount] = stepSize*args->sliceSteps;
           }
           // if (sub->nbytes < sizes[subCount]) sizes[subCount] = sub->nbytes;
@@ -1505,7 +1527,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         uint64_t step = subGroup->posted;
         struct recvNetResources* resources = (struct recvNetResources*) (subGroup->connection->transportResources);
         void** requestPtr = subGroup->requests+(step%NCCL_STEPS);
-        bool ignoreCompletion = ncclParamNetOptionalRecvCompletion() && ((args->protocol == NCCL_PROTO_LL128) || (args->protocol == NCCL_PROTO_LL)) && (subCount == 1);
+        bool ignoreCompletion = ncclParamNetOptionalRecvCompletion() && ((args->protocol == NCCL_PROTO_LL128) || (args->protocol == NCCL_PROTO_LL) || (args->protocol == NCCL_PROTO_LL6)) && (subCount == 1);
         if (!checkedNetAttr++)
           setXferNetAttrs(proxyState, args, 0);
         if (ignoreCompletion) *requestPtr = (void *)NCCL_NET_OPTIONAL_RECV_COMPLETION;

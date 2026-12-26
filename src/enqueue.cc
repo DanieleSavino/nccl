@@ -466,7 +466,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         aggBeg->algorithm = agg.algorithm;
         aggBeg->protocol = agg.protocol;
         aggBeg->bineCfg = agg.bineCfg;
-        if (aggBeg->protocol == NCCL_PROTO_LL) aggBeg->trafficBytes *= 4;
+        if (aggBeg->protocol == NCCL_PROTO_LL || aggBeg->protocol == NCCL_PROTO_LL6) aggBeg->trafficBytes *= 4;
         aggBeg->nMaxChannels = agg.nMaxChannels;
         aggBeg->nWarps = agg.nWarps;
         aggBeg->devFuncId = agg.devFuncId;
@@ -670,7 +670,7 @@ static ncclResult_t scheduleCollTasksToPlan(
       }
     } else { // not task->isCollnet
       int trafficPerByte = ncclFuncTrafficPerByte(task->func, comm->nRanks);
-      if (task->protocol == NCCL_PROTO_LL) trafficPerByte *= 4;
+      if (task->protocol == NCCL_PROTO_LL || task->protocol == NCCL_PROTO_LL6) trafficPerByte *= 4;
       size_t cellSize = divUp(divUp(MinTrafficPerChannel, (size_t)trafficPerByte), 16) * 16;
       int elementsPerCell = cellSize/elementSize;
       size_t cells = divUp(task->count*elementSize, cellSize);
@@ -1993,6 +1993,7 @@ static ncclResult_t updateCollCostTable(
     if (a == NCCL_ALGO_PAT && info->func == ncclFuncReduceScatter
         && (info->opDev.op == ncclDevPreMulSum || info->opDev.op == ncclDevSumPostDiv)) continue;
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
+      if (p == NCCL_PROTO_LL6 && !ncclLL6Supported(info->func, info->datatype)) continue;
       NCCLCHECK(ncclTopoGetAlgoTime(comm, info->func, a, p, nBytes, numPipeOps, &table[a][p]));
       // Relegate fp8 reduction trees of sufficient depth that they incur precision loss
       // to be least preferred.
@@ -2014,7 +2015,7 @@ static ncclResult_t updateCollCostTable(
 // with the node count.
 static int bineRootedThreads(ncclFunc_t func, int protocol, bool multiLane, size_t nBytes) {
   const size_t K = 1024;
-  if (protocol == NCCL_PROTO_LL) {
+  if (protocol == NCCL_PROTO_LL || protocol == NCCL_PROTO_LL6) {
     if (!multiLane && nBytes <= 2*K) return 128;
     return nBytes <= (multiLane ? 128*K : 64*K) ? 256 : NCCL_MAX_NTHREADS;
   }
@@ -2142,7 +2143,7 @@ static ncclResult_t topoGetAlgoInfo(
       const ncclBineKernel_t k = bineKernelForCfg(info->func, info->bineCfg, info->protocol, comm->bineHost.S,
                                                   comm->bineHost.hier.ok, (int64_t)nBytes);
       nt = bineRootedThreads(info->func, info->protocol, k == BINE_KERNEL_BC_HIER || k == BINE_KERNEL_RD_HIER, nBytes);
-    } else if (info->func == ncclFuncAllReduce && !treeKernel && arNt == 0 && info->protocol == NCCL_PROTO_LL && nBytes <= 64*1024) {
+    } else if (info->func == ncclFuncAllReduce && !treeKernel && arNt == 0 && (info->protocol == NCCL_PROTO_LL || info->protocol == NCCL_PROTO_LL6) && nBytes <= 64*1024) {
       nt = std::min(nt, 256);   // the size-scaled count above is back at 640 from 4 KB on: 10-15 % slower
     }
     // Channels: the extra ones (NCCL_BINE_MIN_NCHANNELS, graph/connect.cc) are only for the
@@ -2196,10 +2197,16 @@ ncclResult_t ncclGetAlgoInfo(
     NCCLCHECK(ncclRegLocalIsValid(regSendBuf, &isSendValid));
     NCCLCHECK(ncclRegLocalIsValid(regRecvBuf, &isRecvValid));
     regBuff = (regSendBuf && regRecvBuf && isSendValid && isRecvValid) || (ncclCudaGraphValid(comm->planner.capturingGraph) && ncclParamGraphRegister());
+    // INFO: [HLC] The plugin interface has no LL6: pass a table without it.
+    float pluginTable[NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS_V5];
+    for (int a = 0; a < NCCL_NUM_ALGORITHMS; a++)
+      for (int p = 0; p < NCCL_NUM_PROTOCOLS_V5; p++) pluginTable[a][p] = collCostTable[a][p];
     NCCLCHECK(comm->tuner->getCollInfo(
           comm->tunerContext, info->func, nBytes,
-          numPipeOps, (float **)collCostTable, NCCL_NUM_ALGORITHMS, NCCL_NUM_PROTOCOLS,
+          numPipeOps, (float **)pluginTable, NCCL_NUM_ALGORITHMS, NCCL_NUM_PROTOCOLS_V5,
           regBuff, &nMaxChannels));
+    for (int a = 0; a < NCCL_NUM_ALGORITHMS; a++)
+      for (int p = 0; p < NCCL_NUM_PROTOCOLS_V5; p++) collCostTable[a][p] = pluginTable[a][p];
     NCCLCHECK(topoGetAlgoInfo(comm, info, nBytes, (float **)collCostTable, simInfo));
   } else {
     NCCLCHECK(topoGetAlgoInfo(comm, info, nBytes, (float **)collCostTable, simInfo));
@@ -2315,6 +2322,7 @@ static ncclResult_t calcCollChunking(
 
   int chunkSize = stepSize*chunkSteps;
   if (info->protocol == NCCL_PROTO_LL) chunkSize /= 2;
+  if (info->protocol == NCCL_PROTO_LL6) chunkSize = chunkSize / (int)sizeof(union ncclLLFifoLine) * NCCL_LL6_DATA_PER_LINE;
   if (info->protocol == NCCL_PROTO_LL128) chunkSize = (chunkSize / NCCL_LL128_LINEELEMS) * NCCL_LL128_DATAELEMS;
   // Buffer-based ceiling; plugins may increase chunk size up to this limit.
   int bufferMaxChunkSize = chunkSize;
@@ -2365,7 +2373,8 @@ static ncclResult_t calcCollChunking(
     // coverity[integer_division]
     while (nBytes / (nChannels*chunkSize) < nstepsLL128*16/ppn && chunkSize > 32768) chunkSize /= 2;
   } else if (info->algorithm == NCCL_ALGO_BINE) {
-    const int safeMinChunkSize = 32768;
+    // LL chunks are never halved (32 KiB is all a step holds); neither are LL6's 48 KiB.
+    const int safeMinChunkSize = info->protocol == NCCL_PROTO_LL6 ? bufferMaxChunkSize : 32768;
     const int desiredChunksPerChannel = bineStages > 0 ? bineStages : 1;
     int availableChunksPerChannel = computeChunksPerChannel(chunkSize);
     while (desiredChunksPerChannel > 0 && availableChunksPerChannel < desiredChunksPerChannel && chunkSize > safeMinChunkSize)

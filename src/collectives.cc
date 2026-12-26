@@ -79,6 +79,7 @@ const char* ncclProtoToString(int proto) {
   case NCCL_PROTO_LL: return "LL";
   case NCCL_PROTO_LL128: return "LL128";
   case NCCL_PROTO_SIMPLE: return "SIMPLE";
+  case NCCL_PROTO_LL6: return "LL6";
   default: return "Unknown";
   }
 }

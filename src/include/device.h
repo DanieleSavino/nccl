@@ -106,6 +106,19 @@ union ncclLLFifoLine {
 // Make sure the clean mask will last for at least NCCL_NSTEPS
 static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK value");
 
+// INFO: [HLC] LL6 (device/prims_ll6.h). A line is an ncclLLFifoLine whose two 8-byte halves hold 6 bytes of data
+// and a 16-bit flag each (12 data bytes in 16, LL has 8):
+//   data1 = d0, flag1 = d1[15:0] | flag << 16, data2 = d2, flag2 = d1[31:16] | flag << 16
+// The flag comes last in each half and needs the same 8-byte atomicity as LL. It wraps every 65536 steps, so
+// it cannot come from conn->step: that counter is shared, and SIMPLE / LL steps would jump over the cleanup
+// below. LL6 counts its own steps per connection (ll6Step, on the GPU and in the proxies): slot, flag and
+// cleanup come from that counter, flow control (head, connFifo) stays on the shared one.
+#define NCCL_LL6_CLEAN_MASK 0x7ff8
+#define NCCL_LL6_FLAG(a) ((uint32_t)((a) & 0xffff))
+#define NCCL_LL6_CLEAN(k) (((k) & NCCL_LL6_CLEAN_MASK) == NCCL_LL6_CLEAN_MASK)
+#define NCCL_LL6_DATA_PER_LINE 12
+static_assert(NCCL_LL6_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL6_CLEAN_MASK value");
+
 #define NCCL_LL128_LINESIZE 128
 #define NCCL_LL128_LINEELEMS (NCCL_LL128_LINESIZE/sizeof(uint64_t))
 #define NCCL_LL128_DATAELEMS (NCCL_LL128_LINEELEMS-1)
@@ -145,7 +158,7 @@ struct ncclConnInfo {
   struct ncclConnFifo* connFifo; // Used for GPU - Proxy communication
 
   uint64_t step;      // Keep where we are
-  uint64_t llLastCleaning;
+  uint64_t ll6Step;   // LL6 steps only (see NCCL_LL6_CLEAN_MASK)
   ncclNetDeviceHandle_t netDeviceHandle;
 };
 
@@ -349,6 +362,7 @@ __host__ __device__ constexpr int ncclProtoGrainSize(int proto) {
   return proto == NCCL_PROTO_LL ? 16 :
          proto == NCCL_PROTO_LL128 ? WARP_SIZE*NCCL_LL128_SHMEM_ELEMS_PER_THREAD/NCCL_LL128_LINEELEMS*NCCL_LL128_DATAELEMS*sizeof(uint64_t) :
          proto == NCCL_PROTO_SIMPLE ? 512 :
+         proto == NCCL_PROTO_LL6 ? 4*NCCL_LL6_DATA_PER_LINE :  // also a multiple of LL's 16
          -1;
 }
 
@@ -594,6 +608,12 @@ extern bool const ncclDevKernelForFuncIsSpecialized[/*funcIndex*/];
 
 // Launch a one-rank reduction on stream.
 ncclResult_t ncclLaunchOneRank(void* dst, void const* src, size_t nElts, struct ncclDevRedOpFull redOp, ncclDataType_t type, cudaStream_t stream);
+
+// INFO: [HLC] LL6 kernels exist for these. Must match required_cuda() in "src/device/generate.py"
+inline bool ncclLL6Supported(int coll, int type) {
+  if (coll == ncclFuncBroadcast) return true;
+  return coll == ncclFuncAllReduce && type != ncclInt64 && type != ncclUint64 && type != ncclFloat64;
+}
 
 // `ncclNvlsSupported()` needs to be in sync with "func_valid" in "src/device/generate.py"
 inline bool ncclNvlsSupported(int devRedOp, int type) {

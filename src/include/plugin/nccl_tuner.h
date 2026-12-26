@@ -40,7 +40,10 @@ typedef ncclNvlDomainInfo_v6_t ncclNvlDomainInfo_t;
 #define NCCL_PROTO_LL 0
 #define NCCL_PROTO_LL128 1
 #define NCCL_PROTO_SIMPLE 2
-#define NCCL_NUM_PROTOCOLS NCCL_NUM_PROTOCOLS_V5 // Simple/LL/LL128
+// INFO: [HLC] LL6: LL with 6 bytes of data and a 2-byte flag per 8 bytes (device/prims_ll6.h). Last, and
+// not part of the tuner plugin interface: plugins keep seeing the NCCL_NUM_PROTOCOLS_V5 protocols.
+#define NCCL_PROTO_LL6 3
+#define NCCL_NUM_PROTOCOLS 4 // LL/LL128/Simple/LL6
 
 #define NCCL_ALGO_PROTO_IGNORE -1.0
 

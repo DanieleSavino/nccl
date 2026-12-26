@@ -58,6 +58,21 @@ struct ProtoLL {
   static constexpr int MaxGroupWidth = 1;
 };
 
+struct ProtoLL6 {
+  static constexpr int Id = NCCL_PROTO_LL6;
+
+  // Data bytes (no flags etc) in one step of the fifo queue.
+  __device__ static int calcBytePerStep() {
+    return ncclShmem.comm.buffSizes[NCCL_PROTO_LL6]/NCCL_STEPS/sizeof(union ncclLLFifoLine)*NCCL_LL6_DATA_PER_LINE;
+  }
+  // Granularity of data bytes transferred per thread.
+  __device__ static int calcBytePerGrain() {
+    return NCCL_LL6_DATA_PER_LINE;
+  }
+  // Group width is how many consecutive group values a subchannel occupies.
+  static constexpr int MaxGroupWidth = 1;
+};
+
 struct ProtoLL128 {
   static constexpr int Id = NCCL_PROTO_LL128;
 
@@ -159,5 +174,6 @@ __device__ inline int checkAbort(int &abortCache, const int abortValue, int &spi
 
 #include "prims_simple.h"
 #include "prims_ll.h"
+#include "prims_ll6.h"
 #include "prims_ll128.h"
 #endif

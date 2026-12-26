@@ -161,6 +161,7 @@ struct ncclProxySubArgs {
   RingAlgorithm *ringAlgo;
   int groupSize; // Number of consecutive sub operations sharing the same recvComm
   uint64_t base;
+  uint64_t ll6Base;   // INFO: [HLC] LL6 step of this op's first step (NCCL_LL6_CLEAN_MASK)
   uint64_t posted;
   uint64_t received;
   uint64_t flushed;

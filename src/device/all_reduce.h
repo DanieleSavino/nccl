@@ -1330,3 +1330,24 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL128
     runBineAllReduce<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };
+
+template<typename T, typename RedOp>
+struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_LL6> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runRing<T, RedOp, ProtoLL6>(tid, nthreads, work);
+  }
+};
+
+template<typename T, typename RedOp>
+struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL6> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runTreeSplit<T, RedOp, ProtoLL6>(tid, nthreads, work);
+  }
+};
+
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_BINE, NCCL_PROTO_LL6> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl *work) {
+    runBineAllReduce<T, RedOp, ProtoLL6>(tid, nthreads, work);
+  }
+};

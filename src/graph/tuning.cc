@@ -233,6 +233,13 @@ static float getNetOverhead(struct ncclComm* comm) {
 
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
 
+// INFO: [HLC] LL6 is experimental: used only where NCCL_PROTO names it ("LL6", "LL,Simple,LL6"), never by
+// default and never through a "^..." list that does not mention it. Same value on every rank.
+bool ncclProtoLL6Requested() {
+  const char* str = ncclGetEnv("NCCL_PROTO");
+  return str != nullptr && strcasestr(str, "LL6") != nullptr;
+}
+
 ncclResult_t ncclTopoInitTunerConstants(struct ncclComm* comm) {
 
   comm->tunerConstants = ncclTunerConstantsDefaults;
@@ -254,6 +261,8 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
     comm->maxThreads[NCCL_ALGO_NVLS_TREE][NCCL_PROTO_SIMPLE] = NCCL_MAX_NTHREADS;
   comm->maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL] = comm->maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL] =
     comm->maxThreads[NCCL_ALGO_BINE][NCCL_PROTO_LL] =
+    comm->maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL6] = comm->maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL6] =
+    comm->maxThreads[NCCL_ALGO_BINE][NCCL_PROTO_LL6] =
     getNthreads("NCCL_NTHREADS", ncclParamNthreads(), 2*WARP_SIZE, NCCL_LL_MAX_NTHREADS, NCCL_LL_MAX_NTHREADS);
   comm->maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL128] = comm->maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL128] =
     comm->maxThreads[NCCL_ALGO_BINE][NCCL_PROTO_LL128] =
@@ -293,7 +302,7 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
           && a != NCCL_ALGO_NVLS && a != NCCL_ALGO_COLLNET_DIRECT) continue;
       if (coll == ncclFuncAllReduce && a == NCCL_ALGO_PAT) continue;
 
-      for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
+      for (int p=0; p<NCCL_NUM_PROTOCOLS_V5; p++) { // LL6: below
         if ((a == NCCL_ALGO_NVLS || a == NCCL_ALGO_NVLS_TREE) && p != NCCL_PROTO_SIMPLE) continue;
         if ((coll == ncclFuncReduceScatter || coll == ncclFuncAllGather)
             && a == NCCL_ALGO_PAT && (p != NCCL_PROTO_SIMPLE || ncclPatEnable(comm) == 0)) continue;
@@ -420,6 +429,16 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
     }
   }
 
+  // INFO: [HLC] LL6 has no measured constants: LL's latency, and 1.5x its bandwidth (the data density).
+  // So where both are enabled, LL6 is preferred to LL; where only one is, the model does not matter.
+  for (int coll=0; coll<NCCL_NUM_FUNCTIONS; coll++) {
+    for (int a : { NCCL_ALGO_TREE, NCCL_ALGO_RING }) {
+      const bool on = coll == ncclFuncBroadcast || coll == ncclFuncAllReduce;
+      comm->bandwidths[coll][a][NCCL_PROTO_LL6] = on ? 1.5f * comm->bandwidths[coll][a][NCCL_PROTO_LL] : 0.0f;
+      comm->latencies[coll][a][NCCL_PROTO_LL6] = comm->latencies[coll][a][NCCL_PROTO_LL];
+    }
+  }
+
   // INFO: [HLC] Bine has no cost model of its own: it is modelled as Tree for AllReduce and as
   // Ring for the other collectives, whose protocols it shares. Without this it got none of their
   // LL bandwidth limits and (almost) no per-step latency, and was auto-selected for sizes where
@@ -439,7 +458,7 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
   int algoEnable[NCCL_NUM_FUNCTIONS*NCCL_NUM_ALGORITHMS];
   for (int f=0; f<NCCL_NUM_FUNCTIONS; f++) {
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
-      protoEnable[f*NCCL_NUM_PROTOCOLS+p] = p == NCCL_PROTO_LL128 ? 2 : 1;
+      protoEnable[f*NCCL_NUM_PROTOCOLS+p] = p == NCCL_PROTO_LL128 ? 2 : p == NCCL_PROTO_LL6 ? 0 : 1;
     }
     for (int a=0; a<NCCL_NUM_ALGORITHMS; a++) {
       algoEnable[f*NCCL_NUM_ALGORITHMS+a] = 1;
@@ -450,6 +469,8 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
   if (protoStr) {
     INFO(NCCL_ENV, "NCCL_PROTO set by environment to %s", protoStr);
     NCCLCHECK(parseList(protoStr, ncclFuncStr, NCCL_NUM_FUNCTIONS, ncclProtoStr, NCCL_NUM_PROTOCOLS, protoEnable));
+    if (!ncclProtoLL6Requested())
+      for (int f=0; f<NCCL_NUM_FUNCTIONS; f++) protoEnable[f*NCCL_NUM_PROTOCOLS+NCCL_PROTO_LL6] = 0;
   }
   const char *algoStr = ncclGetEnv("NCCL_ALGO");
   if (algoStr) {
@@ -576,10 +597,12 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
   // Set per-thread amount of work before we increase nThreads and nChannels
   for (int a=0; a<NCCL_NUM_ALGORITHMS; a++) {
     comm->threadThresholds[a][NCCL_PROTO_LL] = NCCL_LL_THREAD_THRESHOLD;
+    comm->threadThresholds[a][NCCL_PROTO_LL6] = NCCL_LL_THREAD_THRESHOLD;
     comm->threadThresholds[a][NCCL_PROTO_LL128] = NCCL_LL128_THREAD_THRESHOLD;
     comm->threadThresholds[a][NCCL_PROTO_SIMPLE] = NCCL_SIMPLE_THREAD_THRESHOLD;
   }
   comm->threadThresholds[NCCL_ALGO_RING][NCCL_PROTO_LL] *= nRanks;
+  comm->threadThresholds[NCCL_ALGO_RING][NCCL_PROTO_LL6] *= nRanks;
   comm->threadThresholds[NCCL_ALGO_COLLNET_DIRECT][NCCL_PROTO_SIMPLE] = 512;
   comm->threadThresholds[NCCL_ALGO_COLLNET_CHAIN][NCCL_PROTO_SIMPLE] = 512;
 
@@ -587,10 +610,10 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
   const char* str = ncclGetEnv("NCCL_THREAD_THRESHOLDS");
   if (str) {
     INFO(NCCL_ENV, "NCCL_THREAD_THRESHOLDS set by environment to %s", str);
-    ssize_t t[2][NCCL_NUM_PROTOCOLS] = {{ -2, -2, -2 }, { -2, -2, -2 }};
+    ssize_t t[2][NCCL_NUM_PROTOCOLS_V5] = {{ -2, -2, -2 }, { -2, -2, -2 }}; // no LL6
     sscanf(str, "%ld %ld %ld %ld %ld %ld", t[0], t[0]+1, t[0]+2, t[1], t[1]+1, t[1]+2);
     for (int a=0; a<2; a++) {
-      for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
+      for (int p=0; p<NCCL_NUM_PROTOCOLS_V5; p++) {
         if (t[a][p] >= 0) comm->threadThresholds[a][p] = t[a][p];
       }
     }
@@ -610,7 +633,7 @@ ncclResult_t ncclTopoTuneModel(struct ncclComm* comm, int minCompCap, int maxCom
 
 // Trees are not perfectly sticking to the model for medium sizes. Applying a static correction
 // factor is not ideal but works quite well. Powers of two, 64 B to 256MB.
-static float treeCorrectionFactor[NCCL_NUM_PROTOCOLS][24] = {
+static float treeCorrectionFactor[NCCL_NUM_PROTOCOLS_V5][24] = {
   { 1.0, 1.0, 1.0, 1.0,  .9,  .8,  .7,  .7,  .7,  .7,  .6,  .5,  .4,  .4,  .5,  .6,  .7,  .8,  .9, 1.0, 1.0, 1.0, 1.0, 1.0 },
   { 1.0, 1.0, 1.0, 1.0, 1.0,  .9,  .8,  .8,  .8,  .7,  .6,  .6,  .6,  .6,  .6,  .6,  .8,  .9,  .9,  .9,  .9, 1.0, 1.0, 1.0 },
   {  .9,  .9,  .9,  .9,  .9,  .9,  .9,  .8,  .7,  .6,  .6,  .5,  .5,  .5,  .5,  .6,  .7,  .8,  .7,  .7,  .8,  .9,  .9,  .9 }
@@ -626,6 +649,7 @@ ncclResult_t ncclTopoGetAlgoTime(struct ncclComm* comm, int coll, int algorithm,
   // INFO: [HLC] Bine has the bandwidth / latency of its reference algorithm (ncclTopoTuneModel):
   // apply the same size corrections, so that they tie exactly.
   if (algorithm == NCCL_ALGO_BINE) algorithm = coll == ncclFuncAllReduce ? NCCL_ALGO_TREE : NCCL_ALGO_RING;
+  if (protocol == NCCL_PROTO_LL6) protocol = NCCL_PROTO_LL;   // same size corrections
   int logSize = log2i(nBytes>>6);
   if (algorithm == NCCL_ALGO_TREE && coll == ncclFuncAllReduce && logSize >= 0 && logSize < 23) bw *= treeCorrectionFactor[protocol][logSize];
   if (algorithm == NCCL_ALGO_NVLS_TREE && coll == ncclFuncAllReduce && logSize >= 0 && logSize < 24 && comm->minCompCap >= 100 && comm->cpuArch == NCCL_TOPO_CPU_ARCH_X86) bw *= treeCorrectionFactor[protocol][logSize];
